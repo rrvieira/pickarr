@@ -186,9 +186,9 @@ func popular(id string, rank int) media.Popular {
 	return media.Popular{IMDbID: id, Title: id, Year: 2024, Votes: 5000, Rating: 7.5, Rank: rank, Link: "https://imdb/" + id}
 }
 
-// newTracker returns a tracker of movies whose chart, library and catalog
-// cover all the cases of the selection.
-func newTracker(store *fakeStore, notifier *fakeNotifier) *Tracker {
+// newTracker returns a tracker of movies, and its Config, whose chart,
+// library and catalog cover all the cases of the selection.
+func newTracker(store *fakeStore, notifier Notifier) (*Tracker, Config) {
 	old := popular("tt-old", 1)
 	old.Year = 2001
 	unpopular := popular("tt-few-votes", 2)
@@ -205,14 +205,17 @@ func newTracker(store *fakeStore, notifier *fakeNotifier) *Tracker {
 		popular("tt-good-2", 8),
 	}
 
-	return &Tracker{
+	tr := &Tracker{
 		Popular: fakePopular{media.Movie: chart},
+		Store:   store,
+		Logger:  slog.New(slog.DiscardHandler),
+	}
+	return tr, Config{
 		Details: fakeDetails{
 			"tt-hindi":  {Language: "hi"},
 			"tt-good-1": {Language: "en", Cast: []string{"Lead"}, Streaming: &media.Streaming{Region: "PT", Services: []media.StreamingService{{Name: "Netflix"}}}},
 			"tt-good-2": {Language: "ko"},
 		},
-		Store:    store,
 		Notifier: notifier,
 		Categories: []Category{{
 			Kind: media.Movie,
@@ -227,7 +230,7 @@ func newTracker(store *fakeStore, notifier *fakeNotifier) *Tracker {
 			},
 			Requirements: requirements,
 		}},
-		Logger: slog.New(slog.DiscardHandler),
+		Schedule: Schedule{9 * time.Hour},
 	}
 }
 
@@ -241,9 +244,9 @@ func TestRunOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	notifier := &fakeNotifier{}
-	tr := newTracker(store, notifier)
+	tr, cfg := newTracker(store, notifier)
 
-	if s := tr.runOnce(t.Context()); s.Err != nil {
+	if s := tr.runOnce(t.Context(), cfg); s.Err != nil {
 		t.Fatalf("runOnce failed: %v", s.Err)
 	}
 
@@ -271,7 +274,7 @@ func TestRunOnce(t *testing.T) {
 	}
 
 	// A second run finds nothing new, and sends nothing.
-	if s := tr.runOnce(t.Context()); s.Err != nil {
+	if s := tr.runOnce(t.Context(), cfg); s.Err != nil {
 		t.Fatalf("second runOnce failed: %v", s.Err)
 	}
 	if notifier.calls != 1 {
@@ -281,8 +284,8 @@ func TestRunOnce(t *testing.T) {
 
 func TestRunOnceSendsOneSummary(t *testing.T) {
 	notifier := &fakeNotifier{}
-	tr := newTracker(newFakeStore(), notifier)
-	tr.Categories = append(tr.Categories, Category{
+	tr, cfg := newTracker(newFakeStore(), notifier)
+	cfg.Categories = append(cfg.Categories, Category{
 		Kind:         media.TVShow,
 		Library:      &fakeLibrary{catalog: map[string]media.Title{"tt-show": {Name: "Show"}}},
 		Requirements: requirements,
@@ -291,9 +294,9 @@ func TestRunOnceSendsOneSummary(t *testing.T) {
 		media.Movie:  tr.Popular.(fakePopular)[media.Movie],
 		media.TVShow: {popular("tt-show", 1)},
 	}
-	tr.Details.(fakeDetails)["tt-show"] = tmdb.Details{Language: "en"}
+	cfg.Details.(fakeDetails)["tt-show"] = tmdb.Details{Language: "en"}
 
-	if s := tr.runOnce(t.Context()); s.Err != nil {
+	if s := tr.runOnce(t.Context(), cfg); s.Err != nil {
 		t.Fatalf("runOnce failed: %v", s.Err)
 	}
 	if notifier.calls != 1 {
@@ -307,10 +310,9 @@ func TestRunOnceSendsOneSummary(t *testing.T) {
 
 func TestRunOnceBuildsRecommendations(t *testing.T) {
 	notifier := &recordingNotifier{}
-	tr := newTracker(newFakeStore(), nil)
-	tr.Notifier = notifier
+	tr, cfg := newTracker(newFakeStore(), notifier)
 
-	tr.runOnce(t.Context())
+	tr.runOnce(t.Context(), cfg)
 
 	want := media.Recommendation{
 		Title:     media.Title{IMDbID: "tt-good-1", Name: "Good 1", Overview: "First."},
@@ -340,9 +342,9 @@ func (r *recordingNotifier) NotifyRecommendations(_ context.Context, recs map[me
 func TestRunOnceKeepsUnsentRecommendations(t *testing.T) {
 	store := newFakeStore()
 	notifier := &fakeNotifier{fail: errors.New("telegram is down")}
-	tr := newTracker(store, notifier)
+	tr, cfg := newTracker(store, notifier)
 
-	if tr.runOnce(t.Context()).Err == nil {
+	if tr.runOnce(t.Context(), cfg).Err == nil {
 		t.Fatal("runOnce succeeded although sending failed")
 	}
 	if !errors.Is(notifier.errors[media.Movie], notifier.fail) {
@@ -356,7 +358,7 @@ func TestRunOnceKeepsUnsentRecommendations(t *testing.T) {
 
 	// Once sending works again, the recommendations are sent.
 	notifier.fail = nil
-	if s := tr.runOnce(t.Context()); s.Err != nil {
+	if s := tr.runOnce(t.Context(), cfg); s.Err != nil {
 		t.Fatalf("runOnce failed: %v", s.Err)
 	}
 	if got := notifier.sent[media.Movie]; !slices.Equal(got, []string{"tt-good-1", "tt-good-2"}) {
@@ -395,20 +397,22 @@ func TestRunOnceRecommendsDueDelayedTitles(t *testing.T) {
 	}
 	notifier := &recordingNotifier{}
 	tr := &Tracker{
-		Popular:  fakePopular{media.Movie: chart},
+		Popular: fakePopular{media.Movie: chart},
+		Store:   store,
+		Logger:  slog.New(slog.DiscardHandler),
+		now:     func() time.Time { return now },
+	}
+	cfg := Config{
 		Details:  details,
-		Store:    store,
 		Notifier: notifier,
 		Categories: []Category{{
 			Kind:         media.Movie,
 			Library:      &fakeLibrary{titles: []media.Title{{IMDbID: "tt-in-library"}}, catalog: catalog},
 			Requirements: requirements,
 		}},
-		Logger: slog.New(slog.DiscardHandler),
-		now:    func() time.Time { return now },
 	}
 
-	if s := tr.runOnce(t.Context()); s.Err != nil {
+	if s := tr.runOnce(t.Context(), cfg); s.Err != nil {
 		t.Fatalf("runOnce failed: %v", s.Err)
 	}
 
@@ -432,10 +436,10 @@ func TestRunOnceRecommendsDueDelayedTitles(t *testing.T) {
 func TestRunOnceCategoriesAreIndependent(t *testing.T) {
 	store := newFakeStore()
 	notifier := &fakeNotifier{}
-	tr := newTracker(store, notifier)
+	tr, cfg := newTracker(store, notifier)
 
 	sonarrErr := errors.New("sonarr is down")
-	tr.Categories = append(tr.Categories, Category{
+	cfg.Categories = append(cfg.Categories, Category{
 		Kind:         media.TVShow,
 		Library:      &fakeLibrary{err: sonarrErr},
 		Requirements: requirements,
@@ -445,7 +449,7 @@ func TestRunOnceCategoriesAreIndependent(t *testing.T) {
 		media.TVShow: {popular("tt-show", 1)},
 	}
 
-	if tr.runOnce(t.Context()).Err == nil {
+	if tr.runOnce(t.Context(), cfg).Err == nil {
 		t.Fatal("runOnce succeeded although a category failed")
 	}
 	if !errors.Is(notifier.errors[media.TVShow], sonarrErr) {
@@ -513,18 +517,19 @@ func waitForRuns(t *testing.T, runs *countingPopular, n int) {
 }
 
 // eight is when the tests that run the tracker take it to be: an hour
-// before the nine o'clock they schedule.
+// before the nine o'clock newTracker schedules.
 var eight = time.Date(2026, 11, 26, 8, 0, 0, 0, time.UTC)
 
-func scheduleAtNine(tr *Tracker) {
-	tr.Schedule = Schedule{9 * time.Hour}
+// atEight makes tr take it to be eight o'clock, and retry right away.
+func atEight(tr *Tracker) {
 	tr.RetryInterval = time.Millisecond
 	tr.now = func() time.Time { return eight }
 }
 
 func TestRunWaitsForSchedule(t *testing.T) {
-	tr := newTracker(newFakeStore(), &fakeNotifier{})
-	scheduleAtNine(tr)
+	tr, cfg := newTracker(newFakeStore(), &fakeNotifier{})
+	atEight(tr)
+	tr.Configure(cfg)
 	runs, stop := startRun(t, tr)
 
 	waitForRuns(t, runs, 1)
@@ -541,13 +546,62 @@ func TestRunWaitsForSchedule(t *testing.T) {
 }
 
 func TestRunRetriesSoonerAfterFailure(t *testing.T) {
-	tr := newTracker(newFakeStore(), &fakeNotifier{fail: errors.New("telegram is down")})
-	scheduleAtNine(tr)
+	tr, cfg := newTracker(newFakeStore(), &fakeNotifier{fail: errors.New("telegram is down")})
+	atEight(tr)
+	tr.Configure(cfg)
 	runs, stop := startRun(t, tr)
 
 	waitForRuns(t, runs, 3)
 	if err := stop(); !errors.Is(err, context.Canceled) {
 		t.Errorf("Run = %v, want context.Canceled", err)
+	}
+}
+
+func TestRunWaitsForConfig(t *testing.T) {
+	tr, cfg := newTracker(newFakeStore(), &fakeNotifier{})
+	atEight(tr)
+	runs, stop := startRun(t, tr)
+	defer stop()
+
+	time.Sleep(50 * time.Millisecond)
+	if n := runs.count(); n != 0 {
+		t.Errorf("ran %d times before being configured", n)
+	}
+	if s := tr.Status(); s.Configured || !s.Next.IsZero() {
+		t.Errorf("Status() = %+v before being configured, want it unconfigured, with no next run", s)
+	}
+	if _, err := tr.Refresh(t.Context()); !errors.Is(err, ErrNotConfigured) {
+		t.Errorf("Refresh before being configured = %v, want ErrNotConfigured", err)
+	}
+
+	// The first Config starts a run right away.
+	tr.Configure(cfg)
+	waitForRuns(t, runs, 1)
+	if !tr.Status().Configured {
+		t.Error("Status().Configured = false once configured")
+	}
+}
+
+func TestConfigureReschedules(t *testing.T) {
+	tr, cfg := newTracker(newFakeStore(), &fakeNotifier{})
+	atEight(tr)
+	tr.Configure(cfg)
+	runs, stop := startRun(t, tr)
+	defer stop()
+	waitForRuns(t, runs, 1)
+
+	cfg.Schedule = Schedule{8*time.Hour + 30*time.Minute, 9 * time.Hour}
+	tr.Configure(cfg)
+	want := eight.Add(30 * time.Minute)
+	deadline := time.Now().Add(5 * time.Second)
+	for !tr.Status().Next.Equal(want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("Status().Next = %v after the schedule changed, want %v", tr.Status().Next, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := runs.count(); n != 1 {
+		t.Errorf("ran %d times, want changing the schedule not to run", n)
 	}
 }
 
@@ -574,8 +628,9 @@ func (g *gatedPopular) count() int {
 }
 
 func TestRefresh(t *testing.T) {
-	tr := newTracker(newFakeStore(), &fakeNotifier{})
-	scheduleAtNine(tr)
+	tr, cfg := newTracker(newFakeStore(), &fakeNotifier{})
+	atEight(tr)
+	tr.Configure(cfg)
 	if _, err := tr.Refresh(t.Context()); !errors.Is(err, ErrNotRunning) {
 		t.Errorf("Refresh before Run = %v, want ErrNotRunning", err)
 	}

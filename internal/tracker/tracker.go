@@ -86,17 +86,23 @@ func (s Schedule) Next(t time.Time) time.Time {
 	return time.Time{}
 }
 
-// Tracker recommends popular titles. Its exported fields must be set before
-// calling Run, and not changed afterwards.
-type Tracker struct {
-	Popular    PopularSource
+// Config is what a tracker checks and where its recommendations go. It may
+// change while the tracker runs: each run keeps the Config it started with.
+type Config struct {
 	Details    DetailsSource
-	Store      Store
 	Notifier   Notifier
 	Categories []Category
-
-	// Schedule tells when to run, besides on start and when refreshed.
+	// Schedule tells when to run, besides on start and when refreshed. It
+	// must not be empty.
 	Schedule Schedule
+}
+
+// Tracker recommends popular titles. Its exported fields must be set before
+// calling Run, and not changed afterwards. It only runs once it is given a
+// Config.
+type Tracker struct {
+	Popular PopularSource
+	Store   Store
 	// RetryInterval is how soon to run again after a run that failed, when
 	// that comes before the next scheduled run.
 	RetryInterval time.Duration
@@ -106,7 +112,10 @@ type Tracker struct {
 	// now returns the current time, which is time.Now when nil.
 	now func() time.Time
 
-	mu sync.Mutex
+	mu     sync.Mutex
+	config *Config
+	// changed wakes Run when the Config changes.
+	changed chan struct{}
 	// ctx is the context of Run, which every run gets.
 	ctx     context.Context
 	current *run
@@ -125,27 +134,81 @@ type RunStatus struct {
 
 // Status tells what the tracker is up to.
 type Status struct {
-	Running bool
+	// Configured is false until the tracker is given a Config, which it
+	// needs to run.
+	Configured bool
+	Running    bool
 	// Last is the latest run that ended, if any.
 	Last *RunStatus
 	// Next is when the next scheduled run starts.
 	Next time.Time
 }
 
-// ErrNotRunning is returned by Refresh when Run is not running.
-var ErrNotRunning = errors.New("tracker: not running")
+var (
+	// ErrNotRunning is returned by Refresh when Run is not running.
+	ErrNotRunning = errors.New("tracker: not running")
+	// ErrNotConfigured is returned by Refresh before the tracker is given a
+	// Config.
+	ErrNotConfigured = errors.New("tracker: not configured")
+)
 
 type run struct {
 	done   chan struct{}
 	status RunStatus
 }
 
-// Run runs the tracker on start, then at the scheduled times, or sooner after
-// a failure, until ctx is done. It returns ctx.Err().
+// Configure sets what the tracker checks from the next run on. A run in
+// progress goes on as it started, and the next scheduled run moves if the
+// Schedule changed. The first Config starts a run.
+func (t *Tracker) Configure(c Config) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.config = &c
+	select {
+	case t.changes() <- struct{}{}:
+	default:
+		// Run is to look at the Config already.
+	}
+}
+
+// changes returns the channel that wakes Run when the Config changes. t.mu
+// must be held.
+func (t *Tracker) changes() chan struct{} {
+	if t.changed == nil {
+		t.changed = make(chan struct{}, 1)
+	}
+	return t.changed
+}
+
+// configuration returns the current Config, reporting false when there is
+// none yet.
+func (t *Tracker) configuration() (Config, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.config == nil {
+		return Config{}, false
+	}
+	return *t.config, true
+}
+
+// Run runs the tracker once it is configured, then at the scheduled times,
+// or sooner after a failure, until ctx is done. It returns ctx.Err().
 func (t *Tracker) Run(ctx context.Context) error {
 	t.mu.Lock()
 	t.ctx = ctx
+	changed := t.changes()
 	t.mu.Unlock()
+
+	for {
+		if _, ok := t.configuration(); ok {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
 
 	for {
 		r := t.start()
@@ -154,17 +217,44 @@ func (t *Tracker) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 
-		now := t.clock()
-		next := t.Schedule.Next(now)
+		// The next run is scheduled with the Config as it is now, so a change
+		// made during the run needs no rescheduling.
+		select {
+		case <-changed:
+		default:
+		}
+		var retry time.Time
 		if r.status.Err != nil {
-			if retry := now.Add(t.RetryInterval); retry.Before(next) {
-				next = retry
-			}
+			retry = t.clock().Add(t.RetryInterval)
+		}
+		if err := t.sleep(ctx, changed, retry); err != nil {
+			return err
+		}
+	}
+}
+
+// sleep waits for the next scheduled run, or for retry when it is set and
+// comes first, scheduling again whenever the Config changes. It returns
+// ctx.Err() if ctx is done first.
+func (t *Tracker) sleep(ctx context.Context, changed <-chan struct{}, retry time.Time) error {
+	var scheduled time.Time
+	for {
+		c, _ := t.configuration()
+		now := t.clock()
+		next := c.Schedule.Next(now)
+		if !retry.IsZero() && retry.Before(next) {
+			next = retry
 		}
 		t.mu.Lock()
 		t.next = next
 		t.mu.Unlock()
-		t.Logger.Info("next run scheduled", "at", next)
+		switch {
+		case scheduled.IsZero():
+			t.Logger.Info("next run scheduled", "at", next)
+		case !next.Equal(scheduled):
+			t.Logger.Info("next run rescheduled", "at", next)
+		}
+		scheduled = next
 
 		timer := time.NewTimer(next.Sub(now))
 		select {
@@ -174,7 +264,10 @@ func (t *Tracker) Run(ctx context.Context) error {
 			// torn down.
 			t.wait()
 			return ctx.Err()
+		case <-changed:
+			timer.Stop()
 		case <-timer.C:
+			return nil
 		}
 	}
 }
@@ -184,9 +277,13 @@ func (t *Tracker) Run(ctx context.Context) error {
 func (t *Tracker) Refresh(ctx context.Context) (RunStatus, error) {
 	t.mu.Lock()
 	running := t.ctx != nil && t.ctx.Err() == nil
+	configured := t.config != nil
 	t.mu.Unlock()
 	if !running {
 		return RunStatus{}, ErrNotRunning
+	}
+	if !configured {
+		return RunStatus{}, ErrNotConfigured
 	}
 
 	r := t.start()
@@ -202,11 +299,11 @@ func (t *Tracker) Refresh(ctx context.Context) (RunStatus, error) {
 func (t *Tracker) Status() Status {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return Status{Running: t.current != nil, Last: t.last, Next: t.next}
+	return Status{Configured: t.config != nil, Running: t.current != nil, Last: t.last, Next: t.next}
 }
 
-// start returns the run in progress, starting one if there is none, so that
-// runs never overlap.
+// start returns the run in progress, starting one with the current Config if
+// there is none, so that runs never overlap. The tracker must be configured.
 func (t *Tracker) start() *run {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -216,9 +313,9 @@ func (t *Tracker) start() *run {
 
 	r := &run{done: make(chan struct{})}
 	t.current = r
-	ctx := t.ctx
+	ctx, c := t.ctx, *t.config
 	go func() {
-		r.status = t.runOnce(ctx)
+		r.status = t.runOnce(ctx, c)
 		t.mu.Lock()
 		t.current, t.last = nil, &r.status
 		t.mu.Unlock()
@@ -237,17 +334,17 @@ func (t *Tracker) wait() {
 	}
 }
 
-// runOnce tracks every category concurrently, then announces the new
+// runOnce tracks every category of c concurrently, then announces the new
 // recommendations of all of them at once. Failures are logged and notified.
-func (t *Tracker) runOnce(ctx context.Context) RunStatus {
+func (t *Tracker) runOnce(ctx context.Context, c Config) RunStatus {
 	status := RunStatus{StartedAt: t.clock()}
 	results := make([]struct {
 		recs []media.Recommendation
 		err  error
-	}, len(t.Categories))
+	}, len(c.Categories))
 	var wg sync.WaitGroup
-	for i, c := range t.Categories {
-		wg.Go(func() { results[i].recs, results[i].err = t.track(ctx, c) })
+	for i, cat := range c.Categories {
+		wg.Go(func() { results[i].recs, results[i].err = t.track(ctx, c.Details, cat) })
 	}
 	wg.Wait()
 
@@ -255,10 +352,10 @@ func (t *Tracker) runOnce(ctx context.Context) RunStatus {
 	recs := make(map[media.Kind][]media.Recommendation)
 	var kinds []media.Kind
 	for i, r := range results {
-		kind := t.Categories[i].Kind
+		kind := c.Categories[i].Kind
 		if r.err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", kind, r.err))
-			t.fail(ctx, kind, r.err)
+			t.fail(ctx, c.Notifier, kind, r.err)
 			continue
 		}
 		if len(r.recs) > 0 {
@@ -268,10 +365,10 @@ func (t *Tracker) runOnce(ctx context.Context) RunStatus {
 	}
 
 	if len(recs) > 0 {
-		if err := t.send(ctx, recs); err != nil {
+		if err := t.send(ctx, c.Notifier, recs); err != nil {
 			errs = append(errs, fmt.Errorf("sending recommendations: %w", err))
 			for _, kind := range kinds {
-				t.fail(ctx, kind, err)
+				t.fail(ctx, c.Notifier, kind, err)
 			}
 		} else {
 			for _, rs := range recs {
@@ -285,22 +382,22 @@ func (t *Tracker) runOnce(ctx context.Context) RunStatus {
 	return status
 }
 
-// fail logs and notifies that tracking kind failed with err.
-func (t *Tracker) fail(ctx context.Context, kind media.Kind, err error) {
+// fail logs and notifies with n that tracking kind failed with err.
+func (t *Tracker) fail(ctx context.Context, n Notifier, kind media.Kind, err error) {
 	if ctx.Err() != nil {
 		// Shutting down: the error is most likely the cancellation.
 		return
 	}
 	t.Logger.Error("tracking failed", "kind", kind, "error", err)
-	if err := t.Notifier.NotifyError(ctx, kind, err); err != nil {
+	if err := n.NotifyError(ctx, kind, err); err != nil {
 		t.Logger.Error("notifying failure", "kind", kind, "error", err)
 	}
 }
 
-// send announces recs, then records them as awaiting a decision. Recording
-// only once sent means that when sending fails they are sent again next run,
-// possibly twice, rather than never.
-func (t *Tracker) send(ctx context.Context, recs map[media.Kind][]media.Recommendation) error {
+// send announces recs with n, then records them as awaiting a decision.
+// Recording only once sent means that when sending fails they are sent again
+// next run, possibly twice, rather than never.
+func (t *Tracker) send(ctx context.Context, n Notifier, recs map[media.Kind][]media.Recommendation) error {
 	pending, err := t.Store.CountPending(ctx)
 	if err != nil {
 		return err
@@ -310,7 +407,7 @@ func (t *Tracker) send(ctx context.Context, recs map[media.Kind][]media.Recommen
 		pending += len(rs)
 	}
 
-	if err := t.Notifier.NotifyRecommendations(ctx, recs, pending); err != nil {
+	if err := n.NotifyRecommendations(ctx, recs, pending); err != nil {
 		return err
 	}
 	for kind, rs := range recs {
@@ -321,9 +418,9 @@ func (t *Tracker) send(ctx context.Context, recs map[media.Kind][]media.Recommen
 	return nil
 }
 
-// track returns the recommendations of c to send. It records right away
-// those in a blacklisted language, which are never sent.
-func (t *Tracker) track(ctx context.Context, c Category) ([]media.Recommendation, error) {
+// track returns the recommendations of c to send, enriched with details. It
+// records right away those in a blacklisted language, which are never sent.
+func (t *Tracker) track(ctx context.Context, details DetailsSource, c Category) ([]media.Recommendation, error) {
 	popular, err := t.Popular.Popular(ctx, c.Kind)
 	if err != nil {
 		return nil, err
@@ -373,7 +470,7 @@ func (t *Tracker) track(ctx context.Context, c Category) ([]media.Recommendation
 		candidates = append(candidates, p)
 	}
 
-	recs := t.enrich(ctx, c.Library, candidates)
+	recs := t.enrich(ctx, details, c.Library, candidates)
 	var wanted, blocked []media.Recommendation
 	for _, r := range recs {
 		if d, ok := delayed[r.IMDbID]; ok {
@@ -405,7 +502,7 @@ func (t *Tracker) clock() time.Time {
 
 // enrich turns candidates into recommendations, in the same order. Candidates
 // that cannot be enriched are left out, to be tried again next run.
-func (t *Tracker) enrich(ctx context.Context, lib Library, candidates []media.Popular) []media.Recommendation {
+func (t *Tracker) enrich(ctx context.Context, details DetailsSource, lib Library, candidates []media.Popular) []media.Recommendation {
 	results := make([]struct {
 		rec media.Recommendation
 		ok  bool
@@ -418,7 +515,7 @@ func (t *Tracker) enrich(ctx context.Context, lib Library, candidates []media.Po
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			rec, err := t.recommendation(ctx, lib, p)
+			rec, err := recommendation(ctx, details, lib, p)
 			if err != nil {
 				t.Logger.Warn("skipping title", "imdb_id", p.IMDbID, "title", p.Title, "error", err)
 				return
@@ -437,8 +534,8 @@ func (t *Tracker) enrich(ctx context.Context, lib Library, candidates []media.Po
 	return recs
 }
 
-func (t *Tracker) recommendation(ctx context.Context, lib Library, p media.Popular) (media.Recommendation, error) {
-	details, err := t.Details.Details(ctx, p.IMDbID)
+func recommendation(ctx context.Context, source DetailsSource, lib Library, p media.Popular) (media.Recommendation, error) {
+	details, err := source.Details(ctx, p.IMDbID)
 	if err != nil {
 		return media.Recommendation{}, err
 	}

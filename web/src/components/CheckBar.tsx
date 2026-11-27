@@ -1,4 +1,4 @@
-import { RotateCw } from 'lucide-react'
+import { RotateCw, SettingsIcon } from 'lucide-react'
 import type { TrackerStatus } from '../api'
 import { formatWhen, plural } from '../format'
 
@@ -7,11 +7,26 @@ interface Props {
   /** A check is running, started here or on schedule. */
   checking: boolean
   onCheck: () => void
+  /** Opens the settings, while they are incomplete, unless they are shown. */
+  onSetUp?: () => void
 }
 
 /** When the charts were last checked, when they will be next, and a way to
  *  check them now. */
-export function CheckBar({ status, checking, onCheck }: Props) {
+export function CheckBar({ status, checking, onCheck, onSetUp }: Props) {
+  if (status && !status.configured) {
+    return (
+      <div className="checkbar">
+        <span className="check-status">IMDb isn't checked until the settings are complete</span>
+        {onSetUp && (
+          <button type="button" className="btn" onClick={onSetUp}>
+            <SettingsIcon size={16} aria-hidden /> Settings
+          </button>
+        )}
+      </div>
+    )
+  }
+
   let text = ''
   const last = status?.last
   if (checking) {

@@ -1,7 +1,7 @@
 // Package store remembers which titles pickarr has already dealt with, either
 // because they were recommended or because they were in the library, so that
 // they are not recommended again. It also keeps the recommendations
-// themselves and what was decided about them.
+// themselves and what was decided about them, and the settings.
 package store
 
 import (
@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/rrvieira/pickarr/internal/media"
+	"github.com/rrvieira/pickarr/internal/settings"
 
 	_ "modernc.org/sqlite" // Registers the "sqlite" database/sql driver.
 )
@@ -61,6 +63,14 @@ var migrations = [][]string{
 	updated_at                TIMESTAMP NOT NULL
 )`,
 	},
+	{
+		// The settings, as a JSON settings.Settings, in a single row.
+		`CREATE TABLE settings (
+	id         INTEGER PRIMARY KEY CHECK (id = 1),
+	value      TEXT NOT NULL,
+	updated_at TIMESTAMP NOT NULL
+)`,
+	},
 }
 
 // Store is a SQLite backed set of IMDb IDs, along with the recommendations
@@ -72,6 +82,13 @@ type Store struct {
 
 // Open opens, creating it if needed, the SQLite database at path.
 func Open(ctx context.Context, path string) (*Store, error) {
+	// The settings hold credentials: a new database is made readable by its
+	// owner only, and SQLite gives its -wal and -shm files the same mode. If
+	// this fails, opening the database below reports why.
+	if f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600); err == nil {
+		_ = f.Close() // Nothing was written.
+	}
+
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("store: opening %s: %w", path, err)
@@ -336,6 +353,41 @@ func (s *Store) UpdateStreaming(ctx context.Context, imdbID string, streaming *m
 		return false, fmt.Errorf("store: updating streaming services of %s: %w", imdbID, err)
 	}
 	return n > 0, nil
+}
+
+// Settings returns the settings saved last. A field that the version of
+// pickarr that saved them did not have yet takes its default. It reports false
+// when no settings were ever saved.
+func (s *Store) Settings(ctx context.Context) (settings.Settings, bool, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE id = 1`).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return settings.Settings{}, false, nil
+	}
+	if err != nil {
+		return settings.Settings{}, false, fmt.Errorf("store: loading settings: %w", err)
+	}
+	st := settings.Defaults()
+	if err := json.Unmarshal([]byte(value), &st); err != nil {
+		return settings.Settings{}, false, fmt.Errorf("store: decoding settings: %w", err)
+	}
+	return st, true, nil
+}
+
+// SaveSettings saves st in place of the settings saved before.
+func (s *Store) SaveSettings(ctx context.Context, st settings.Settings) error {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return fmt.Errorf("store: saving settings: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (id, value, updated_at) VALUES (1, ?, ?)
+ON CONFLICT (id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		string(b), s.now().UTC(),
+	); err != nil {
+		return fmt.Errorf("store: saving settings: %w", err)
+	}
+	return nil
 }
 
 // setStatus changes the status of the recommendation of the given title to

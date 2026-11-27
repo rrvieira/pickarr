@@ -9,16 +9,25 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/rrvieira/pickarr/internal/media"
+	"github.com/rrvieira/pickarr/internal/settings"
 	"github.com/rrvieira/pickarr/internal/tracker"
 )
 
 var imdbIDPattern = regexp.MustCompile(`^tt\d+$`)
+
+// libraries are the kinds of title each library in the paths of the API
+// holds.
+var libraries = map[string]media.Kind{"radarr": media.Movie, "sonarr": media.TVShow}
+
+// maxBody bounds the size of request bodies.
+const maxBody = 64 << 10
 
 // Adder adds titles to a library.
 type Adder interface {
@@ -52,6 +61,19 @@ type StreamingSource interface {
 	Streaming(ctx context.Context, imdbID string) (*media.Streaming, error)
 }
 
+// SettingsService keeps the settings, and puts changes to them into effect.
+type SettingsService interface {
+	Settings() settings.Settings
+	// UpdateSettings changes the settings to s, as settings.Settings.Update
+	// does, and returns them as saved. It returns settings.Problems, and
+	// changes nothing, when s cannot be used.
+	UpdateSettings(ctx context.Context, s settings.Settings) (settings.Settings, error)
+	// QualityProfiles returns the names of the quality profiles of the
+	// library of kind at lib, as settings.Settings.Connection finds it. It
+	// returns settings.Problems when lib cannot be used.
+	QualityProfiles(ctx context.Context, kind media.Kind, lib settings.Library) ([]string, error)
+}
+
 // Services are what the API relies on.
 type Services struct {
 	// Libraries holds the library each kind of title is added to.
@@ -59,6 +81,7 @@ type Services struct {
 	Recommendations Recommendations
 	Tracker         Tracker
 	Streaming       StreamingSource
+	Settings        SettingsService
 }
 
 type server struct {
@@ -87,7 +110,10 @@ func New(svc Services, assets fs.FS, logger *slog.Logger) (http.Handler, error) 
 	mux.HandleFunc("POST /api/recommendations/{imdbID}/delay", s.decide(svc.Recommendations.Delay, "delayed"))
 	mux.HandleFunc("POST /api/recommendations/{imdbID}/dismiss", s.decide(svc.Recommendations.Dismiss, "dismissed"))
 	mux.HandleFunc("POST /api/recommendations/{imdbID}/streaming", s.updateStreaming)
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
+	mux.HandleFunc("GET /api/settings", s.settings)
+	mux.HandleFunc("PUT /api/settings", s.updateSettings)
+	mux.HandleFunc("POST /api/settings/{library}/profiles", s.qualityProfiles)
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut} {
 		mux.HandleFunc(method+" /api/", func(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "not found")
 		})
@@ -105,7 +131,10 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 // the tracker, which tells how that went.
 func (s *server) refresh(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.Tracker.Refresh(r.Context()); err != nil {
-		if errors.Is(err, tracker.ErrNotRunning) {
+		switch {
+		case errors.Is(err, tracker.ErrNotConfigured):
+			writeError(w, http.StatusConflict, "Pickarr isn't set up yet: finish its settings first")
+		case errors.Is(err, tracker.ErrNotRunning):
 			writeError(w, http.StatusServiceUnavailable, "pickarr is shutting down")
 		}
 		// Otherwise the client went away.
@@ -174,6 +203,54 @@ func (s *server) updateStreaming(w http.ResponseWriter, r *http.Request) {
 	}
 	rec.Streaming = streaming
 	writeJSON(w, http.StatusOK, toJSON(rec))
+}
+
+func (s *server) settings(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, settingsToJSON(s.Settings.Settings()))
+}
+
+// updateSettings replaces the settings. Those left out of the request keep
+// their values, as do the credentials left empty, unless settings.Update
+// decides otherwise.
+func (s *server) updateSettings(w http.ResponseWriter, r *http.Request) {
+	next, _ := s.Settings.Settings().Redacted()
+	if !decodeBody(w, r, &next) {
+		return
+	}
+	saved, err := s.Settings.UpdateSettings(r.Context(), next)
+	if writeProblems(w, err) {
+		return
+	}
+	if err != nil {
+		s.logger.Error("saving settings", "error", err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, settingsToJSON(saved))
+}
+
+// qualityProfiles lists the quality profiles of a library at the URL and with
+// the API key of the request, which tells whether pickarr can reach it.
+func (s *server) qualityProfiles(w http.ResponseWriter, r *http.Request) {
+	kind, ok := libraries[r.PathValue("library")]
+	if !ok {
+		writeError(w, http.StatusNotFound, "no library named "+r.PathValue("library"))
+		return
+	}
+	var lib settings.Library
+	if !decodeBody(w, r, &lib) {
+		return
+	}
+	profiles, err := s.Settings.QualityProfiles(r.Context(), kind, lib)
+	if writeProblems(w, err) {
+		return
+	}
+	if err != nil {
+		s.logger.Warn("listing quality profiles", "library", r.PathValue("library"), "error", err)
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]string{"profiles": orEmpty(profiles)})
 }
 
 // decide returns a handler that changes a recommendation with change, which
@@ -279,11 +356,30 @@ func toJSON(sr media.SavedRecommendation) recommendation {
 	return rec
 }
 
+// settingsJSON is the JSON form of the settings. Credentials are left out:
+// Secrets tells which are set instead.
+type settingsJSON struct {
+	Settings settings.Settings `json:"settings"`
+	Secrets  map[string]bool   `json:"secrets"`
+	// Problems tells what keeps the settings from being used, by field.
+	Problems settings.Problems `json:"problems"`
+}
+
+func settingsToJSON(st settings.Settings) settingsJSON {
+	redacted, secrets := st.Redacted()
+	problems := settings.Problems{}
+	if _, err := st.Config(); err != nil {
+		problems, _ = errors.AsType[settings.Problems](err)
+	}
+	return settingsJSON{Settings: redacted, Secrets: secrets, Problems: problems}
+}
+
 // status is the JSON form of a tracker.Status.
 type status struct {
-	Running bool       `json:"running"`
-	Last    *runStatus `json:"last,omitempty"`
-	Next    *time.Time `json:"next,omitempty"`
+	Configured bool       `json:"configured"`
+	Running    bool       `json:"running"`
+	Last       *runStatus `json:"last,omitempty"`
+	Next       *time.Time `json:"next,omitempty"`
 }
 
 type runStatus struct {
@@ -294,7 +390,7 @@ type runStatus struct {
 }
 
 func statusToJSON(ts tracker.Status) status {
-	st := status{Running: ts.Running}
+	st := status{Configured: ts.Configured, Running: ts.Running}
 	if l := ts.Last; l != nil {
 		st.Last = &runStatus{StartedAt: l.StartedAt, EndedAt: l.EndedAt, New: l.New}
 		if l.Err != nil {
@@ -324,6 +420,38 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// writeProblems replies with the problems err holds, by field, if it holds
+// any, and reports whether it did.
+func writeProblems(w http.ResponseWriter, err error) bool {
+	problems, ok := errors.AsType[settings.Problems](err)
+	if !ok {
+		return false
+	}
+	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+		"error":    "Some settings are missing or invalid",
+		"problems": problems,
+	})
+	return true
+}
+
+// decodeBody decodes the JSON body of r into v. When it can't, it replies with
+// an error and returns false.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	// Browsers send JSON to another site only if CORS, which pickarr doesn't
+	// allow, lets them: other sites can't make these requests.
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "expected a JSON body")
+		return false
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return false
+	}
+	return true
 }
 
 func withHeaders(next http.Handler) http.Handler {

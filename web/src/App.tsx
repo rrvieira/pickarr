@@ -1,5 +1,15 @@
-import { CircleCheck, Clock, History, Inbox, Popcorn, RotateCw, X, type LucideIcon } from 'lucide-react'
-import { useCallback, useEffect, useState, type MouseEvent, type ReactNode } from 'react'
+import {
+  CircleCheck,
+  Clock,
+  History,
+  Inbox,
+  Popcorn,
+  RotateCw,
+  SettingsIcon,
+  X,
+  type LucideIcon,
+} from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
   addTitle,
   delayTitle,
@@ -15,15 +25,17 @@ import { CheckBar } from './components/CheckBar'
 import { HistoryList } from './components/HistoryList'
 import { KindSections } from './components/KindSections'
 import { RecommendationCard, type Decision } from './components/RecommendationCard'
+import { SettingsPage } from './components/SettingsPage'
 import { formatDate, KINDS, plural } from './format'
 
-type Tab = 'pending' | 'later' | 'history'
+type Tab = 'pending' | 'later' | 'history' | 'settings'
 
 /** The browser URL is the tab shown; Telegram links to the pending one. */
 const TABS: { tab: Tab; path: string; label: string; icon: LucideIcon }[] = [
   { tab: 'pending', path: '/', label: 'Pending', icon: Inbox },
   { tab: 'later', path: '/later', label: 'Later', icon: Clock },
   { tab: 'history', path: '/history', label: 'History', icon: History },
+  { tab: 'settings', path: '/settings', label: 'Settings', icon: SettingsIcon },
 ]
 
 function readTab(): Tab {
@@ -64,8 +76,14 @@ export default function App() {
   const [status, setStatus] = useState<TrackerStatus | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const checking = refreshing || Boolean(status?.running)
+  // Whether the settings shown have changes not saved yet.
+  const settingsDirty = useRef(false)
+  const onSettingsDirty = useCallback((dirty: boolean) => {
+    settingsDirty.current = dirty
+  }, [])
 
   const open = useCallback((next: Tab) => {
+    if (next !== 'settings' && settingsDirty.current && !window.confirm('Discard the changes to the settings?')) return
     const path = TABS.find((t) => t.tab === next)!.path
     if (window.location.pathname !== path) history.pushState(null, '', path)
     setTab(next)
@@ -153,7 +171,8 @@ export default function App() {
   const pending = (recs ?? []).filter((r) => r.status === 'sent').sort(byRecommended)
   const later = (recs ?? []).filter((r) => r.status === 'delayed').sort(byUpdated)
   const all = [...(recs ?? [])].sort(byRecommended)
-  const counts: Record<Tab, number> = { pending: pending.length, later: later.length, history: all.length }
+  const counts: Record<Tab, number> = { pending: pending.length, later: later.length, history: all.length, settings: 0 }
+  const notSetUp = status?.configured === false
 
   useEffect(() => {
     document.title = pending.length > 0 ? `(${pending.length}) Pickarr` : 'Pickarr'
@@ -187,8 +206,16 @@ export default function App() {
     setRecs((current) => current?.map((r) => (r.imdbId === rec.imdbId ? updated : r)) ?? null)
   }
 
+  const settingsSaved = () => {
+    setNotice({ text: 'Settings saved. They apply from the next check on.' })
+    // The schedule may have changed, or the first check started.
+    setReloads((n) => n + 1)
+  }
+
   let content: ReactNode = null
-  if (!recs && error) {
+  if (tab === 'settings') {
+    content = <SettingsPage onSaved={settingsSaved} onDirtyChange={onSettingsDirty} />
+  } else if (!recs && error) {
     content = (
       <State icon={<Inbox size={40} />} title="Couldn't load the recommendations">
         <p>{error.message}</p>
@@ -201,7 +228,16 @@ export default function App() {
     )
   } else if (recs && tab === 'pending') {
     content =
-      pending.length === 0 ? (
+      pending.length === 0 && notSetUp ? (
+        <State icon={<SettingsIcon size={40} />} title="Pickarr isn't set up yet">
+          <p>It needs a few settings, such as how to reach Radarr and Sonarr, before it checks IMDb.</p>
+          <div className="state-actions">
+            <button type="button" className="btn primary" onClick={() => open('settings')}>
+              Open the settings
+            </button>
+          </div>
+        </State>
+      ) : pending.length === 0 ? (
         <State icon={<CircleCheck size={40} />} title="All caught up">
           <p>New recommendations arrive with the next check of the IMDb charts.</p>
         </State>
@@ -274,6 +310,8 @@ export default function App() {
               href={path}
               className="tab"
               aria-current={tab === t ? 'page' : undefined}
+              // The label of the settings is hidden first on narrow screens.
+              aria-label={t === 'settings' ? label : undefined}
               onClick={(ev) => {
                 if (isPlainClick(ev)) {
                   ev.preventDefault()
@@ -282,7 +320,7 @@ export default function App() {
               }}
             >
               <Icon size={16} aria-hidden />
-              <span className="tab-label">{label}</span>
+              <span className={t === 'settings' ? 'tab-label secondary' : 'tab-label'}>{label}</span>
               {recs && counts[t] > 0 && <span className="count">{counts[t]}</span>}
             </a>
           ))}
@@ -291,9 +329,14 @@ export default function App() {
 
       <div className={`progress${loading || checking ? ' active' : ''}`} aria-hidden />
 
-      <CheckBar status={status} checking={checking} onCheck={check} />
+      <CheckBar
+        status={status}
+        checking={checking}
+        onCheck={check}
+        onSetUp={tab === 'settings' ? undefined : () => open('settings')}
+      />
 
-      {(notice || (recs && error)) && (
+      {(notice || (recs && error && tab !== 'settings')) && (
         <div className={`notice${!notice || notice.failed ? ' error' : ''}`} role="status">
           <span>
             {notice ? notice.text : `Couldn't refresh: ${error?.message}`}{' '}

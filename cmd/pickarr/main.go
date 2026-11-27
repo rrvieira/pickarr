@@ -24,13 +24,9 @@ import (
 	"github.com/rrvieira/pickarr/internal/config"
 	"github.com/rrvieira/pickarr/internal/imdb"
 	"github.com/rrvieira/pickarr/internal/media"
-	"github.com/rrvieira/pickarr/internal/servarr"
 	"github.com/rrvieira/pickarr/internal/server"
 	"github.com/rrvieira/pickarr/internal/store"
-	"github.com/rrvieira/pickarr/internal/telegram"
-	"github.com/rrvieira/pickarr/internal/tmdb"
 	"github.com/rrvieira/pickarr/internal/tracker"
-	"github.com/rrvieira/pickarr/internal/tvdb"
 	"github.com/rrvieira/pickarr/web"
 )
 
@@ -82,7 +78,8 @@ func probe() int {
 
 // run runs pickarr until ctx is done. It reads its configuration with getenv,
 // logs to stdout, serves on ln, which it closes, the web UI in assets, and
-// sends every outgoing request through transport.
+// sends every outgoing request through transport. The settings come from the
+// database, but for the first start, when getenv provides them.
 func run(ctx context.Context, getenv func(string) string, stdout io.Writer, ln net.Listener, transport http.RoundTripper, assets fs.FS) error {
 	defer ln.Close()
 
@@ -108,29 +105,23 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer, ln n
 	}()
 
 	hc := &http.Client{Timeout: requestTimeout, Transport: transport}
-	radarr := servarr.NewRadarr(cfg.Radarr, hc)
-	sonarr := servarr.NewSonarr(cfg.Sonarr, tvdb.New(hc), hc)
-	tmdbClient := tmdb.New(cfg.TMDbAPIKey, cfg.WatchRegion, hc)
-
 	t := &tracker.Tracker{
-		Popular:  imdb.New(hc),
-		Details:  tmdbClient,
-		Store:    db,
-		Notifier: telegram.New(cfg.TelegramToken, cfg.TelegramChatID, cfg.ActionAddress, hc),
-		Categories: []tracker.Category{
-			{Kind: media.Movie, Library: radarr, Requirements: cfg.Movies},
-			{Kind: media.TVShow, Library: sonarr, Requirements: cfg.TVShows},
-		},
-		Schedule:      cfg.RefreshTimes,
+		Popular:       imdb.New(hc),
+		Store:         db,
 		RetryInterval: cfg.RetryInterval,
 		Logger:        logger,
 	}
+	l := &live{store: db, tracker: t, http: hc, logger: logger}
+	if err := l.load(ctx, getenv); err != nil {
+		return err
+	}
 
 	handler, err := server.New(server.Services{
-		Libraries:       map[media.Kind]server.Adder{media.Movie: radarr, media.TVShow: sonarr},
+		Libraries:       map[media.Kind]server.Adder{media.Movie: adder{l, media.Movie}, media.TVShow: adder{l, media.TVShow}},
 		Recommendations: db,
 		Tracker:         t,
-		Streaming:       tmdbClient,
+		Streaming:       l,
+		Settings:        l,
 	}, assets, logger)
 	if err != nil {
 		return err

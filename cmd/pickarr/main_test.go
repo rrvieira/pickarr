@@ -16,22 +16,12 @@ import (
 	"time"
 )
 
-// TestEndToEnd runs pickarr against fake services: it checks the summary sent
-// on the first run, decides on the recommendations through the API, adding a
-// movie and a TV show, then restarts pickarr to check nothing is sent twice.
-// Run it with -v to see the message and logs.
-func TestEndToEnd(t *testing.T) {
-	fake := newFakeServices(t)
-	dbPath := filepath.Join(t.TempDir(), "pickarr.db")
+// pageURL is the address of pickarr the Telegram summaries link to.
+const pageURL = "http://pickarr.test:7877"
 
-	app := startApp(t, fake, dbPath)
-	app.waitForRun(t, 1)
-
-	msgs := fake.sentMessages()
-	for _, m := range msgs {
-		t.Logf("Telegram message:\n%s\n", m)
-	}
-	want := `<b>🍿 4 new recommendations</b>
+// firstSummary is the Telegram summary of the first run, with the language
+// blacklist of legacyEnv.
+const firstSummary = `<b>🍿 4 new recommendations</b>
 
 <b>🎥 Movies</b>
 • <a href="https://www.imdb.com/title/tt1000001">The Last Lighthouse (2026)</a> · 8.4 · by Northwind Pictures
@@ -41,9 +31,27 @@ func TestEndToEnd(t *testing.T) {
 • <a href="https://www.imdb.com/title/tt2000001">Harbor Lights (2025)</a> · 8.6 · by Atlântico TV · on Max, RTP Play
 • <a href="https://www.imdb.com/title/tt2000002">Spirit Blade (2026)</a> · 8.0 · by Kumo Studio
 
-<a href="` + app.url + `">👉 Review 4 pending</a>`
-	if len(msgs) != 1 || msgs[0] != want {
-		t.Errorf("sent %d messages, want a single one:\n%s", len(msgs), want)
+<a href="` + pageURL + `">👉 Review 4 pending</a>`
+
+// TestEndToEnd runs pickarr against fake services, configured by the
+// variables it took before it had a settings page: it checks the summary sent
+// on the first run, decides on the recommendations through the API, adding a
+// movie and a TV show, changes the settings, then restarts pickarr to check
+// nothing is sent twice and the settings changed are kept. Run it with -v to
+// see the messages and logs.
+func TestEndToEnd(t *testing.T) {
+	fake := newFakeServices(t)
+	env := legacyEnv(filepath.Join(t.TempDir(), "pickarr.db"))
+
+	app := startApp(t, fake, env)
+	app.waitForRun(t, 1)
+
+	msgs := fake.sentMessages()
+	for _, m := range msgs {
+		t.Logf("Telegram message:\n%s\n", m)
+	}
+	if len(msgs) != 1 || msgs[0] != firstSummary {
+		t.Errorf("sent %d messages, want a single one:\n%s", len(msgs), firstSummary)
 	}
 	if !strings.Contains(app.logs.String(), `msg="skipping title" imdb_id=tt1000006`) {
 		t.Error("the title unknown to TMDb was not reported as skipped")
@@ -171,7 +179,7 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("refresh", func(t *testing.T) {
 		resp := app.post(t, "/api/refresh", http.StatusOK)
 		last, _ := resp["last"].(map[string]any)
-		if resp["running"] != false || last["new"] != 0.0 || last["error"] != nil || resp["next"] == nil {
+		if resp["configured"] != true || resp["running"] != false || last["new"] != 0.0 || last["error"] != nil || resp["next"] == nil {
 			t.Errorf("refresh = %v, want a run that found nothing new, and the next one scheduled", resp)
 		}
 		if got := len(fake.sentMessages()); got != len(msgs) {
@@ -179,19 +187,83 @@ func TestEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("imported settings", func(t *testing.T) {
+		got := app.settings(t)
+		if len(got.Problems) != 0 {
+			t.Errorf("problems = %v, want none", got.Problems)
+		}
+		if want := map[string]bool{"radarr.apiKey": true, "sonarr.apiKey": true, "tmdb.apiKey": true, "telegram.token": true}; !reflect.DeepEqual(got.Secrets, want) {
+			t.Errorf("secrets = %v, want %v", got.Secrets, want)
+		}
+		checkFields(t, got.Settings, map[string]any{
+			"languageBlacklist": []any{"hi"},
+			"radarr":            map[string]any{"url": "http://radarr.test", "apiKey": "", "qualityProfile": "Ultra-HD"},
+			"telegram":          map[string]any{"token": "", "chatId": "42", "pageUrl": pageURL},
+			"tvShows":           map[string]any{"minYear": 2021.0, "minVotes": 3000.0, "minRating": 7.5, "delayVotes": 3000.0},
+		})
+	})
+
+	t.Run("change settings", func(t *testing.T) {
+		// The saved API key is never sent to another address.
+		resp := app.request(t, http.MethodPost, "/api/settings/radarr/profiles", map[string]any{"url": "http://elsewhere.test"}, http.StatusUnprocessableEntity)
+		if problems, _ := resp["problems"].(map[string]any); problems["radarr.apiKey"] == nil {
+			t.Errorf("profiles elsewhere = %v, want the API key asked for", resp)
+		}
+		resp = app.request(t, http.MethodPost, "/api/settings/radarr/profiles", map[string]any{"url": "http://radarr.test"}, http.StatusOK)
+		if want := []any{"HD-1080p", "Ultra-HD"}; !reflect.DeepEqual(resp["profiles"], want) {
+			t.Errorf("profiles = %v, want %v", resp["profiles"], want)
+		}
+		app.request(t, http.MethodPut, "/api/settings", map[string]any{
+			"radarr": map[string]any{"url": "http://elsewhere.test", "apiKey": "", "qualityProfile": "Ultra-HD"},
+		}, http.StatusUnprocessableEntity)
+
+		// Fewer votes make Niche Film a candidate, from the next check on.
+		app.request(t, http.MethodPut, "/api/settings", map[string]any{
+			"movies": map[string]any{"minYear": 2021, "minVotes": 100, "minRating": 5.7, "delayVotes": 3000},
+		}, http.StatusOK)
+		if got := len(fake.sentMessages()); got != len(msgs) {
+			t.Errorf("changing the settings sent %d messages", got-len(msgs))
+		}
+		resp = app.post(t, "/api/refresh", http.StatusOK)
+		if last, _ := resp["last"].(map[string]any); last["new"] != 1.0 || last["error"] != nil {
+			t.Errorf("refresh = %v, want Niche Film found", resp)
+		}
+		want := `<b>🍿 1 new recommendation</b>
+
+<b>🎥 Movies</b>
+• <a href="https://www.imdb.com/title/tt1000004">Niche Film (2025)</a> · 7.9
+
+<a href="` + pageURL + `">👉 Review 1 pending</a>`
+		if sent := fake.sentMessages(); len(sent) != len(msgs)+1 || sent[len(sent)-1] != want {
+			t.Errorf("sent %q, want a new message:\n%s", sent[len(msgs):], want)
+		}
+		// The recommendations made before are left as they were.
+		checkStatuses(t, app.recommendations(t), map[string]string{
+			"tt1000001": "added", "tt1000007": "delayed", "tt2000001": "dismissed", "tt2000002": "added",
+			"tt1000005": "blocked", "tt1000004": "sent",
+		})
+	})
+
 	if err := app.stop(); err != nil {
 		t.Fatalf("pickarr stopped with: %v", err)
 	}
 
 	// After a restart on the same database, everything is already known, and
-	// the delayed movie has not gained votes.
-	restarted := startApp(t, fake, dbPath)
+	// the delayed movie has not gained votes. The settings come from the
+	// database, no longer from the environment.
+	restarted := startApp(t, fake, env)
 	restarted.waitForRun(t, 1)
+	if got := restarted.settings(t).Settings["movies"].(map[string]any)["minVotes"]; got != 100.0 {
+		t.Errorf("after restarting, movies.minVotes = %v, want the 100 it was changed to", got)
+	}
 	if err := restarted.stop(); err != nil {
 		t.Fatalf("pickarr stopped with: %v", err)
 	}
-	if got := len(fake.sentMessages()); got != len(msgs) {
-		t.Errorf("after restarting, %d more messages were sent", got-len(msgs))
+	if got := len(fake.sentMessages()); got != len(msgs)+1 {
+		t.Errorf("after restarting, %d more messages were sent", got-len(msgs)-1)
+	}
+	if !strings.Contains(restarted.logs.String(), `msg="these variables are ignored`) {
+		t.Error("after restarting, the variables still set were not reported as ignored")
 	}
 
 	logs := app.logs.String() + restarted.logs.String()
@@ -203,26 +275,65 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
+// TestFirstStart runs pickarr for the first time, with no settings in the
+// environment: it waits for them to be completed through the API, then checks
+// the charts right away.
+func TestFirstStart(t *testing.T) {
+	fake := newFakeServices(t)
+	app := startApp(t, fake, map[string]string{
+		"DATABASE_PATH": filepath.Join(t.TempDir(), "pickarr.db"),
+		"LOG_LEVEL":     "debug",
+	})
+
+	status := app.request(t, http.MethodGet, "/api/status", nil, http.StatusOK)
+	if status["configured"] != false || status["next"] != nil {
+		t.Errorf("status = %v, want pickarr not configured, and no check scheduled", status)
+	}
+	app.post(t, "/api/refresh", http.StatusConflict)
+
+	got := app.settings(t)
+	for _, field := range []string{"radarr.url", "radarr.apiKey", "radarr.qualityProfile", "sonarr.url", "tmdb.apiKey", "telegram.token", "telegram.chatId", "telegram.pageUrl"} {
+		if got.Problems[field] != "Required" {
+			t.Errorf("problem of %s = %q, want Required", field, got.Problems[field])
+		}
+	}
+	checkFields(t, got.Settings, map[string]any{
+		"movies":       map[string]any{"minYear": 2021.0, "minVotes": 3000.0, "minRating": 5.7, "delayVotes": 3000.0},
+		"refreshTimes": []any{"09:00"},
+		"tag":          "pickarr",
+		"tmdb":         map[string]any{"apiKey": "", "watchRegion": "PT"},
+	})
+
+	settings := got.Settings
+	settings["radarr"] = map[string]any{"url": "http://radarr.test", "apiKey": radarrAPIKey, "qualityProfile": "Ultra-HD"}
+	settings["sonarr"] = map[string]any{"url": "http://sonarr.test", "apiKey": sonarrAPIKey, "qualityProfile": "Ultra-HD"}
+	settings["tmdb"] = map[string]any{"apiKey": tmdbAPIKey, "watchRegion": "PT"}
+	settings["telegram"] = map[string]any{"token": telegramToken, "chatId": "42", "pageUrl": pageURL}
+	settings["languageBlacklist"] = []any{"hi"}
+	resp := app.request(t, http.MethodPut, "/api/settings", settings, http.StatusOK)
+	if problems, _ := resp["problems"].(map[string]any); len(problems) != 0 {
+		t.Errorf("problems once set = %v, want none", problems)
+	}
+
+	app.waitForRun(t, 1)
+	if msgs := fake.sentMessages(); len(msgs) != 1 || msgs[0] != firstSummary {
+		t.Errorf("sent %q, want a single message:\n%s", msgs, firstSummary)
+	}
+	if status := app.request(t, http.MethodGet, "/api/status", nil, http.StatusOK); status["configured"] != true {
+		t.Errorf("status = %v, want pickarr configured", status)
+	}
+	if !strings.Contains(app.logs.String(), `msg="the settings are incomplete`) {
+		t.Error("the incomplete settings were not logged")
+	}
+}
+
 // ui stands for the built web UI.
 var ui = fstest.MapFS{"index.html": {Data: []byte("<!doctype html><title>Pickarr</title>")}}
 
-type app struct {
-	url  string
-	logs *syncBuffer
-	stop func() error
-}
-
-// startApp runs pickarr on a free port, with every outgoing request going to
-// fake.
-func startApp(t *testing.T, fake *fakeServices, dbPath string) *app {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := &app{url: "http://" + ln.Addr().String(), logs: &syncBuffer{}}
-
-	env := map[string]string{
+// legacyEnv returns the environment of a pickarr whose database is at dbPath,
+// with the variables that set it up before it had a settings page.
+func legacyEnv(dbPath string) map[string]string {
+	return map[string]string{
 		"RADARR_URL":                  "http://radarr.test",
 		"RADARR_API_KEY":              radarrAPIKey,
 		"RADARR_QUALITY_PROFILE_NAME": "Ultra-HD",
@@ -230,13 +341,30 @@ func startApp(t *testing.T, fake *fakeServices, dbPath string) *app {
 		"SONARR_API_KEY":              sonarrAPIKey,
 		"SONARR_QUALITY_PROFILE_NAME": "Ultra-HD",
 		"TMDB_API_KEY":                tmdbAPIKey,
-		"ACTION_ADDRESS":              a.url,
+		"ACTION_ADDRESS":              pageURL,
 		"TELEGRAM_USER_TOKEN":         telegramToken,
 		"TELEGRAM_CHAT_ID":            "42",
 		"LANGUAGE_BLACKLIST":          "hi",
 		"DATABASE_PATH":               dbPath,
 		"LOG_LEVEL":                   "debug",
 	}
+}
+
+type app struct {
+	url  string
+	logs *syncBuffer
+	stop func() error
+}
+
+// startApp runs pickarr on a free port, configured by env, with every
+// outgoing request going to fake.
+func startApp(t *testing.T, fake *fakeServices, env map[string]string) *app {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &app{url: "http://" + ln.Addr().String(), logs: &syncBuffer{}}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -282,22 +410,72 @@ func (a *app) get(t *testing.T, path string) string {
 // response, if any.
 func (a *app) post(t *testing.T, path string, wantStatus int) map[string]any {
 	t.Helper()
-	resp, err := http.Post(a.url+path, "", nil)
+	return a.request(t, http.MethodPost, path, nil, wantStatus)
+}
+
+// request sends body, unless nil, as JSON, checks the response status, and
+// returns the decoded response, if any. Responses must not leak credentials.
+func (a *app) request(t *testing.T, method, path string, body any, wantStatus int) map[string]any {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, a.url+path, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	got, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != wantStatus {
-		t.Fatalf("POST %s: status %d, want %d (body: %s)", path, resp.StatusCode, wantStatus, body)
+		t.Fatalf("%s %s: status %d, want %d (body: %s)", method, path, resp.StatusCode, wantStatus, got)
 	}
+	checkNoSecrets(t, string(got))
 	var v map[string]any
-	if len(body) > 0 {
-		if err := json.Unmarshal(body, &v); err != nil {
-			t.Fatalf("POST %s: decoding response: %v", path, err)
+	if len(got) > 0 {
+		if err := json.Unmarshal(got, &v); err != nil {
+			t.Fatalf("%s %s: decoding response: %v", method, path, err)
 		}
 	}
 	return v
+}
+
+type settingsResponse struct {
+	Settings map[string]any
+	Secrets  map[string]bool
+	Problems map[string]string
+}
+
+// settings returns the settings, as the API sends them.
+func (a *app) settings(t *testing.T) settingsResponse {
+	t.Helper()
+	body := a.get(t, "/api/settings")
+	checkNoSecrets(t, body)
+	var s settingsResponse
+	if err := json.Unmarshal([]byte(body), &s); err != nil {
+		t.Fatalf("decoding settings: %v", err)
+	}
+	return s
+}
+
+func checkNoSecrets(t *testing.T, body string) {
+	t.Helper()
+	for _, secret := range []string{radarrAPIKey, sonarrAPIKey, tmdbAPIKey, telegramToken} {
+		if strings.Contains(body, secret) {
+			t.Errorf("response leaks %q: %s", secret, body)
+		}
+	}
 }
 
 // recommendations returns the recommendations listed by the API, by IMDb ID.

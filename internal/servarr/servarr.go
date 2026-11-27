@@ -96,12 +96,22 @@ func (c *client) rootFolder(ctx context.Context) (string, error) {
 	return folders[0].Path, nil
 }
 
-func (c *client) qualityProfileID(ctx context.Context, name string) (int, error) {
-	var profiles []struct {
-		ID   int    `json:"id"`
-		Name string `json:"name"`
-	}
+type qualityProfile struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+func (c *client) qualityProfiles(ctx context.Context) ([]qualityProfile, error) {
+	var profiles []qualityProfile
 	if err := c.get(ctx, "qualityprofile", nil, &profiles); err != nil {
+		return nil, err
+	}
+	return profiles, nil
+}
+
+func (c *client) qualityProfileID(ctx context.Context, name string) (int, error) {
+	profiles, err := c.qualityProfiles(ctx)
+	if err != nil {
 		return 0, err
 	}
 	for _, p := range profiles {
@@ -110,6 +120,22 @@ func (c *client) qualityProfileID(ctx context.Context, name string) (int, error)
 		}
 	}
 	return 0, fmt.Errorf("%s: no quality profile named %q", c.name, name)
+}
+
+// QualityProfiles returns the names of the quality profiles of the Radarr or
+// Sonarr instance cfg points to, which only needs its URL and API key. It
+// tells whether pickarr can reach that instance.
+func QualityProfiles(ctx context.Context, name string, cfg Config, hc *http.Client) ([]string, error) {
+	c := newClient(name, cfg, hc)
+	profiles, err := c.qualityProfiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(profiles))
+	for i, p := range profiles {
+		names[i] = p.Name
+	}
+	return names, nil
 }
 
 // tagID returns the ID of the tag with the given label, creating the tag if

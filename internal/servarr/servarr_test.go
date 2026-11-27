@@ -315,3 +315,21 @@ func TestRadarrAddMisconfigured(t *testing.T) {
 		})
 	}
 }
+
+func TestQualityProfiles(t *testing.T) {
+	_, cfg, hc := newFakeArr(t, map[string]response{
+		"GET /api/v3/qualityprofile": {body: `[{"id": 3, "name": "HD-1080p"}, {"id": 4, "name": "Ultra-HD"}]`},
+	})
+	got, err := QualityProfiles(t.Context(), "sonarr", cfg, hc)
+	if want := []string{"HD-1080p", "Ultra-HD"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("QualityProfiles = %v, %v, want %v", got, err, want)
+	}
+
+	_, cfg, hc = newFakeArr(t, map[string]response{
+		"GET /api/v3/qualityprofile": {status: http.StatusUnauthorized, body: "Unauthorized"},
+	})
+	_, err = QualityProfiles(t.Context(), "sonarr", cfg, hc)
+	if want := "sonarr: GET qualityprofile: unexpected status 401: Unauthorized"; err == nil || err.Error() != want {
+		t.Errorf("QualityProfiles error = %v, want %q", err, want)
+	}
+}

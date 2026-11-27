@@ -3,12 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/rrvieira/pickarr/internal/media"
+	"github.com/rrvieira/pickarr/internal/settings"
 )
 
 func TestStore(t *testing.T) {
@@ -300,5 +302,68 @@ func checkDelayed(t *testing.T, s *Store, want map[string]media.Delayed) {
 		if g.Rating != w.Rating || g.Votes != w.Votes || !g.RecommendedAt.Equal(w.RecommendedAt) {
 			t.Errorf("Delayed[%s] = %+v, want %+v", id, g, w)
 		}
+	}
+}
+
+func TestSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pickarr.db")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, found, err := s.Settings(t.Context()); err != nil || found {
+		t.Fatalf("Settings of a new database = found %v, %v, want none", found, err)
+	}
+
+	want := settings.Defaults()
+	want.Radarr = settings.Library{URL: "http://radarr:7878", APIKey: "radarr-key", QualityProfile: "Ultra-HD"}
+	if err := s.SaveSettings(t.Context(), want); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	want.Movies.MinVotes = 100
+	want.RefreshTimes = []string{"07:00", "21:00"}
+	if err := s.SaveSettings(t.Context(), want); err != nil {
+		t.Fatalf("SaveSettings again: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The settings survive reopening the database.
+	s, err = Open(t.Context(), path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	got, found, err := s.Settings(t.Context())
+	if err != nil || !found || !reflect.DeepEqual(got, want) {
+		t.Errorf("Settings = %+v, %v, %v, want %+v", got, found, err, want)
+	}
+
+	// The database holds credentials.
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o077 != 0 {
+		t.Errorf("database mode = %v, %v, want it readable by its owner only", info.Mode(), err)
+	}
+}
+
+func TestSettingsMissingFieldsTakeDefaults(t *testing.T) {
+	s := openStore(t)
+	// Settings saved by a version that had no TV show requirements nor tag.
+	if _, err := s.db.ExecContext(t.Context(),
+		`INSERT INTO settings (id, value, updated_at) VALUES (1, ?, ?)`,
+		`{"movies":{"minYear":2024,"minVotes":10,"minRating":6,"delayVotes":5},"radarr":{"url":"http://radarr"}}`, time.Now(),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := s.Settings(t.Context())
+	if err != nil {
+		t.Fatalf("Settings: %v", err)
+	}
+	want := settings.Defaults()
+	want.Movies = settings.Requirements{MinYear: 2024, MinVotes: 10, MinRating: 6, DelayVotes: 5}
+	want.Radarr.URL = "http://radarr"
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Settings =\n%+v\nwant\n%+v", got, want)
 	}
 }
