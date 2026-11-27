@@ -2,16 +2,34 @@
 #
 #   make run                                          # run pickarr as configured in .env
 #   make push IMAGE=rrvieir4/pickarr VERSION=2.0      # publish :2.0 and :latest
+#   make push deploy                                  # publish, then update the server (IMAGE, NAS and NAS_DIR in .env)
 
 # Repository to tag the image as, without the tag.
 IMAGE    ?= pickarr
 VERSION  ?= latest
 # A comma-separated list builds a multi-arch image, which only works with push.
 PLATFORM ?= linux/amd64
+# SSH host of the server and the path of the Compose project that runs pickarr
+# there, whose deploy.sh pulls the image of the services it is given and
+# recreates their containers.
+NAS      ?=
+NAS_DIR  ?=
 
-# The configuration of run and dev: see .env.example.
+# The configuration of run and dev, and possibly IMAGE, NAS and NAS_DIR: see
+# .env.example.
 -include .env
 export
+
+ifneq ($(filter push,$(MAKECMDGOALS)),)
+ifeq ($(findstring /,$(IMAGE)),)
+$(error Set IMAGE to your Docker Hub repository, e.g. make push IMAGE=myuser/pickarr)
+endif
+endif
+ifneq ($(filter deploy,$(MAKECMDGOALS)),)
+ifeq ($(and $(NAS),$(NAS_DIR)),)
+$(error Set NAS and NAS_DIR to the SSH host and the Compose project path, e.g. in .env)
+endif
+endif
 
 TAGS := -t $(IMAGE):$(VERSION)
 ifneq ($(VERSION),latest)
@@ -22,7 +40,7 @@ BUILD_IMAGE := docker buildx build --platform $(PLATFORM) $(TAGS)
 GO_SRC  := cmd internal web/embed.go
 WEB_SRC := $(shell find web/src web/public -type f) $(wildcard web/*.json web/*.ts web/index.html)
 
-.PHONY: help run dev build test lint check fmt image push clean
+.PHONY: help run dev build test lint check fmt image push deploy clean
 
 help: ## Show this list
 	@awk -F ':.*## ' '/^[a-z]+:.*## / {printf "  make %-6s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -57,6 +75,9 @@ image: ## Build the Docker image into the local Docker
 
 push: ## Build the Docker image and push it (needs IMAGE=<user>/pickarr)
 	$(BUILD_IMAGE) --push .
+
+deploy: ## Update the container on the server to the last pushed image (needs NAS and NAS_DIR)
+	ssh -t $(NAS) $(NAS_DIR)/deploy.sh pickarr
 
 clean: ## Remove the binary and the built UI
 	rm -rf pickarr web/dist

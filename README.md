@@ -170,6 +170,7 @@ make dev                                     # Same, with the web page live-relo
 make test                                    # Go tests
 make check                                   # Go tests, go vet, gofmt, golangci-lint, and the web page's type check and lint
 make image                                   # Docker image
+make push deploy                             # Publish the image, then update the server over SSH (IMAGE, NAS and NAS_DIR in .env)
 go test -v -run TestEndToEnd ./cmd/pickarr   # The whole app against fake services, printing the Telegram message
 go test -tags integration ./internal/imdb    # Also query the real IMDb API
 ```
