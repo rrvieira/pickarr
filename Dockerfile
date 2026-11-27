@@ -1,17 +1,39 @@
-FROM openjdk:8-jdk
-EXPOSE 8080:8080
+# syntax=docker/dockerfile:1
 
-RUN wget -qO - https://www.mongodb.org/static/pgp/server-4.4.asc | apt-key add - \
-    && echo "deb http://repo.mongodb.org/apt/debian buster/mongodb-org/4.4 main" | tee /etc/apt/sources.list.d/mongodb-org-4.4.list \
-    && apt-get update \
-    && apt-get install -y mongodb-org
+# The build stages run on the build machine's own architecture and Go
+# cross-compiles for the target, so building for another one stays fast.
 
-RUN mkdir /app
-RUN mkdir /data
+FROM --platform=$BUILDPLATFORM node:26-alpine AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
 
-COPY ./build/install/pickarr/ /app/
-COPY ./mongod.conf /app/bin/mongod.conf
-COPY ./pickarr.sh /app/bin/pickarr.sh
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+ARG TARGETOS TARGETARCH
+WORKDIR /src
 
-WORKDIR /app/bin
-CMD ["./pickarr.sh"]
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ cmd/
+COPY internal/ internal/
+COPY web/embed.go web/
+COPY --from=web /src/web/dist web/dist
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/pickarr ./cmd/pickarr \
+    && mkdir /out/data
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY --from=build /out/pickarr /pickarr
+# Owned by the image user, so that a named volume mounted there is writable.
+COPY --from=build --chown=nonroot:nonroot /out/data /data
+
+ENV DATABASE_PATH=/data/pickarr.db
+VOLUME /data
+EXPOSE 7877
+
+# The image has no shell or curl: the binary checks its own health.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["/pickarr", "-healthcheck"]
+ENTRYPOINT ["/pickarr"]

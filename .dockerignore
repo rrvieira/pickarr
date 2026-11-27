@@ -1,0 +1,10 @@
+.git
+.golangci.yml
+.DS_Store
+.env
+*.db
+*.db-*
+/pickarr
+docker-compose.yml
+**/node_modules
+web/dist

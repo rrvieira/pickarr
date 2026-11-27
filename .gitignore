@@ -1,5 +1,7 @@
-build/
-.gradle/
+/pickarr
+*.db
+*.db-*
+.DS_Store
 .idea/
 docker-compose.yml
-pickarr.log
+.env
