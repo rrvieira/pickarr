@@ -18,7 +18,7 @@ data class RadarrItem(
     override val year: Int,
     val hasFile: Boolean?,
     val youTubeTrailerId: String?,
-    val studio: String,
+    val studio: String?,
     val rootFolderPath: String?,
     val qualityProfileId: Int?,
     val monitored: Boolean?,
@@ -40,5 +40,5 @@ data class RadarrItem(
     val addOptions: MovieAddOptions?
 ) : ServarrItem {
     override val from: String
-        get() = studio
+        get() = studio?: ""
 }

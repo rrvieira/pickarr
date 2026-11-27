@@ -10,7 +10,7 @@ data class SonarrItem(
     val status: String?,
     val ended: Boolean?,
     override val overview: String,
-    val network: String,
+    val network: String?,
     val airTime: String?,
     override val images: List<Image>,
     val remotePoster: String?,
@@ -41,5 +41,5 @@ data class SonarrItem(
     val addOptions: TVAddOptions?
 ) : ServarrItem {
     override val from: String
-        get() = network
+        get() = network?: ""
 }

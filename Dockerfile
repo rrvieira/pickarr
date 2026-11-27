@@ -1,8 +1,8 @@
-FROM openjdk:8-jdk
-EXPOSE 8080:8080
+FROM eclipse-temurin:8-jdk-focal
+EXPOSE 8080
 
 RUN wget -qO - https://www.mongodb.org/static/pgp/server-4.4.asc | apt-key add - \
-    && echo "deb http://repo.mongodb.org/apt/debian buster/mongodb-org/4.4 main" | tee /etc/apt/sources.list.d/mongodb-org-4.4.list \
+    && echo "deb https://repo.mongodb.org/apt/ubuntu focal/mongodb-org/4.4 multiverse" | tee /etc/apt/sources.list.d/mongodb-org-4.4.list \
     && apt-get update \
     && apt-get install -y mongodb-org
 

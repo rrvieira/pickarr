@@ -29,6 +29,7 @@ suspend inline fun <reified R : Any> HttpClient.pickarrGet(
 
 suspend inline fun <reified R : Any> HttpClient.pickarrPost(
     url: String,
+    expectedStatus: HttpStatusCode = HttpStatusCode.Created,
     block: HttpRequestBuilder.() -> Unit = {}
 ): Response<R, PickarrError> {
     return try {
@@ -36,7 +37,7 @@ suspend inline fun <reified R : Any> HttpClient.pickarrPost(
             block()
         }
 
-        if (httpResponse.status == HttpStatusCode.Created) {
+        if (httpResponse.status == expectedStatus) {
             Response.Success(httpResponse.receive())
         } else {
             Response.Failure(PickarrError.ApiError("Response status code not expected: ${httpResponse.status.value}. For 'post': $url"))

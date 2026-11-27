@@ -2,7 +2,7 @@ package com.rrvieir4.pickarr.services.clients.imdb
 
 import com.rrvieir4.pickarr.services.clients.PickarrError
 import com.rrvieir4.pickarr.services.clients.Response
-import com.rrvieir4.pickarr.services.clients.pickarrGet
+import com.rrvieir4.pickarr.services.clients.pickarrPost
 import com.rrvieir4.pickarr.services.utils.rewrap
 import io.ktor.client.*
 import io.ktor.client.request.*
@@ -11,39 +11,65 @@ import io.ktor.http.*
 class ImdbClient(private val httpClient: HttpClient) {
 
     suspend fun getPopularMovies(): Response<List<ImdbItem>, PickarrError> {
-        return getPopular(POPULAR_MOVIES_URL)
+        return getPopular(CHART_MOST_POPULAR_MOVIES)
     }
 
     suspend fun getPopularTV(): Response<List<ImdbItem>, PickarrError> {
-        return getPopular(POPULAR_TV_URL)
+        return getPopular(CHART_MOST_POPULAR_TV_SHOWS)
     }
 
-    private suspend fun getPopular(imdbUrl: String): Response<List<ImdbItem>, PickarrError> {
-        return getPopularMediaHtml(imdbUrl).rewrap { htmlResponse ->
-            htmlResponse.parseImdbMediaList(IMDB_URL)?.let {
-                Response.Success(it)
-            } ?: Response.Failure(PickarrError.ParseError("Could not parse imdb html response"))
-        }
-    }
+    private suspend fun getPopular(chartType: String): Response<List<ImdbItem>, PickarrError> {
+        val query = """
+            query {
+                chartTitles(chart: {chartType: $chartType}, first: $RESULTS_LIMIT) {
+                    edges {
+                        node {
+                            id
+                            originalTitleText { text }
+                            releaseYear { year }
+                            ratingsSummary { aggregateRating voteCount }
+                        }
+                        currentRank
+                    }
+                }
+            }
+        """.trimIndent()
 
-    private suspend fun getPopularMediaHtml(url: String): Response<String, PickarrError> {
-        return httpClient.pickarrGet(url) {
-            headers {
-                accept(ContentType.Text.Html)
-                userAgent(USER_AGENT)
-                header(HttpHeaders.AcceptLanguage, HEADER_ACCEPT_LANGUAGE)
+        return httpClient.pickarrPost<ImdbGraphQlResponse>(GRAPHQL_URL, HttpStatusCode.OK) {
+            contentType(ContentType.Application.Json)
+            header(HEADER_IMDB_CLIENT_NAME, HEADER_IMDB_CLIENT_NAME_VALUE)
+            body = mapOf("query" to query)
+        }.rewrap { response ->
+            val edges = response.data?.chartTitles?.edges
+            if (edges != null) {
+                Response.Success(edges.map { edge ->
+                    val node = edge.node
+                    ImdbItem(
+                        imdbId = node.id,
+                        title = node.originalTitleText.text,
+                        year = node.releaseYear?.year ?: 0,
+                        link = "$IMDB_URL/title/${node.id}",
+                        rating = (node.ratingsSummary.aggregateRating ?: 0.0).toFloat(),
+                        totalVotes = node.ratingsSummary.voteCount ?: 0,
+                        popularityPosition = edge.currentRank
+                    )
+                })
+            } else {
+                Response.Failure(PickarrError.ParseError("Could not parse imdb graphql response"))
             }
         }
     }
 
     private companion object {
         private const val IMDB_URL = "https://www.imdb.com"
-        private const val POPULAR_TV_URL = "$IMDB_URL/chart/tvmeter"
-        private const val POPULAR_MOVIES_URL = "$IMDB_URL/chart/moviemeter"
+        private const val GRAPHQL_URL = "https://graphql.imdb.com/"
+        private const val RESULTS_LIMIT = 100
 
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:92.0) Gecko/20100101 Firefox/92.0"
-        private const val HEADER_ACCEPT_LANGUAGE = "en-US"
+        private const val CHART_MOST_POPULAR_MOVIES = "MOST_POPULAR_MOVIES"
+        private const val CHART_MOST_POPULAR_TV_SHOWS = "MOST_POPULAR_TV_SHOWS"
+
+        // graphql.imdb.com rejects requests without this header with a 403
+        private const val HEADER_IMDB_CLIENT_NAME = "x-imdb-client-name"
+        private const val HEADER_IMDB_CLIENT_NAME_VALUE = "imdb-web-next-localized"
     }
-
 }
