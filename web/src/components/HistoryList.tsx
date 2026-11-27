@@ -1,4 +1,4 @@
-import { Download, ExternalLink, Repeat } from 'lucide-react'
+import { Download, ExternalLink, Repeat, Search } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import type { Kind, Recommendation, Status } from '../api'
 import { formatDate, formatRating, formatVotes, KIND_ORDER, KINDS, languageName } from '../format'
@@ -22,6 +22,20 @@ const FILTERS: { status: Status | null; label: string }[] = [
   { status: 'blocked', label: 'Blocked' },
 ]
 
+/** Lowercased and without accents or punctuation, so that "amelie" finds
+ *  "Amélie" and "dune part two" finds "Dune: Part Two". */
+const fold = (text: string) =>
+  text
+    .normalize('NFD')
+    .replace(/[^\p{L}\p{N}\s]/gu, '')
+    .toLowerCase()
+
+/** Whether the title has every word of the search, in any order. */
+const matches = (rec: Recommendation, words: string[]) => {
+  const title = fold(rec.title)
+  return words.every((word) => title.includes(word))
+}
+
 interface Props {
   recs: Recommendation[]
   /** Adds a title that was turned down or blocked after all. */
@@ -30,20 +44,34 @@ interface Props {
 
 /** Every recommendation, most recent first, with the answer it got. */
 export function HistoryList({ recs, onAdd }: Props) {
+  const [query, setQuery] = useState('')
   const [kind, setKind] = useState<Kind | null>(null)
   const [answer, setAnswer] = useState<Status | null>(null)
-  const ofKind = kind ? recs.filter((r) => r.kind === kind) : recs
+  const words = fold(query).split(/\s+/).filter(Boolean)
+  const found = words.length > 0 ? recs.filter((r) => matches(r, words)) : recs
+  const ofKind = kind ? found.filter((r) => r.kind === kind) : found
   const shown = answer ? ofKind.filter((r) => r.status === answer) : ofKind
 
   return (
     <>
+      <div className="search">
+        <Search size={16} aria-hidden />
+        <input
+          type="search"
+          placeholder="Search titles"
+          aria-label="Search titles"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      </div>
       <div className="filters" role="group" aria-label="Filter by kind">
-        <Chip active={kind === null} count={recs.length} onClick={() => setKind(null)}>
+        <Chip active={kind === null} count={found.length} onClick={() => setKind(null)}>
           All titles
         </Chip>
         {KIND_ORDER.map((k) => {
-          const count = recs.filter((r) => r.kind === k).length
-          if (count === 0) return null
+          const count = found.filter((r) => r.kind === k).length
+          // Like an answer below, a kind the search left out stays if picked.
+          if (count === 0 && kind !== k) return null
           const { plural, icon: Icon } = KINDS[k]
           return (
             <Chip key={k} active={kind === k} count={count} onClick={() => setKind(k)}>
