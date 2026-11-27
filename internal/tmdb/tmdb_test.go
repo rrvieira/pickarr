@@ -42,6 +42,7 @@ func TestDetailsMovie(t *testing.T) {
 			{"name": "Supporting", "popularity": 3.5},
 			{"name": "Lead", "popularity": 20.1},
 			{"name": "", "popularity": 50},
+			{"name": "Lead", "popularity": 20.1},
 			{"name": "Extra", "popularity": 0.2}
 		]}`,
 		"/movie/42/watch/providers": `{"id": 42, "results": {}}`,

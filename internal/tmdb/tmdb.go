@@ -71,7 +71,8 @@ func (c *Client) Details(ctx context.Context, imdbID string) (Details, error) {
 	})
 	cast := make([]string, 0, len(credits.Cast))
 	for _, m := range credits.Cast {
-		if m.Name != "" {
+		// TMDb lists an actor once per role.
+		if m.Name != "" && !slices.Contains(cast, m.Name) {
 			cast = append(cast, m.Name)
 		}
 	}
