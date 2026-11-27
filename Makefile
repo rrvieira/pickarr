@@ -7,7 +7,8 @@
 # Repository to tag the image as, without the tag.
 IMAGE    ?= pickarr
 VERSION  ?= latest
-# A comma-separated list builds a multi-arch image, which only works with push.
+# linux/amd64 for an Intel/AMD NAS, linux/arm64 for ARM. A comma-separated
+# list builds a multi-arch image, which only works with push.
 PLATFORM ?= linux/amd64
 # SSH host of the server and the path of the Compose project that runs pickarr
 # there, whose deploy.sh pulls the image of the services it is given and
