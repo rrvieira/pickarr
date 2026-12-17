@@ -20,6 +20,27 @@ func (f fakePopular) Popular(_ context.Context, kind media.Kind) ([]media.Popula
 	return f[kind], nil
 }
 
+func (f fakePopular) Titles(context.Context, []string) ([]media.Popular, error) {
+	return nil, errors.New("no titles out of the charts")
+}
+
+// fakeIMDb also knows titles out of the charts, and records the IDs it is
+// asked for.
+type fakeIMDb struct {
+	fakePopular
+	titles map[string]media.Popular
+	asked  []string
+}
+
+func (f *fakeIMDb) Titles(_ context.Context, imdbIDs []string) ([]media.Popular, error) {
+	f.asked = append(f.asked, imdbIDs...)
+	var titles []media.Popular
+	for _, id := range imdbIDs {
+		titles = append(titles, f.titles[id])
+	}
+	return titles, nil
+}
+
 type fakeDetails map[string]tmdb.Details
 
 func (f fakeDetails) Details(_ context.Context, imdbID string) (tmdb.Details, error) {
@@ -59,12 +80,12 @@ func newFakeStore() *fakeStore {
 	return &fakeStore{ids: map[string]media.Kind{}, statuses: map[string]media.Status{}, delayed: map[string]media.Delayed{}}
 }
 
-func (f *fakeStore) Delayed(_ context.Context, imdbIDs []string) (map[string]media.Delayed, error) {
+func (f *fakeStore) Delayed(_ context.Context, kind media.Kind) (map[string]media.Delayed, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delayed := map[string]media.Delayed{}
-	for _, id := range imdbIDs {
-		if d, ok := f.delayed[id]; ok {
+	for id, d := range f.delayed {
+		if f.ids[id] == kind {
 			delayed[id] = d
 		}
 	}
@@ -82,11 +103,17 @@ func (f *fakeStore) SaveRecommendations(_ context.Context, kind media.Kind, stat
 	return nil
 }
 
-// delay records a recommendation of id, delayed as d.
+// delay records a recommendation of a movie, delayed as d.
 func (f *fakeStore) delay(id string, d media.Delayed) {
+	f.delayKind(media.Movie, id, d)
+}
+
+// delayKind records a recommendation of a title of the given kind, delayed
+// as d.
+func (f *fakeStore) delayKind(kind media.Kind, id string, d media.Delayed) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ids[id] = media.Movie
+	f.ids[id] = kind
 	f.statuses[id] = media.StatusDelayed
 	f.delayed[id] = d
 }
@@ -430,6 +457,71 @@ func TestRunOnceRecommendsDueDelayedTitles(t *testing.T) {
 		if got := store.status(id); got != media.StatusDelayed {
 			t.Errorf("%s recorded as %q, want it still delayed", id, got)
 		}
+	}
+}
+
+func TestRunOnceRecommendsDueDelayedTitlesOutOfTheChart(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	lastWeek := media.Delayed{Rating: 7.8, Votes: 5000, RecommendedAt: now.Add(-8 * 24 * time.Hour)}
+
+	out := func(id string, votes int) media.Popular {
+		p := popular(id, 0)
+		p.Votes = votes
+		return p
+	}
+	imdb := &fakeIMDb{
+		fakePopular: fakePopular{media.Movie: {popular("tt-in-chart", 1)}},
+		titles: map[string]media.Popular{
+			"tt-gone-due":       out("tt-gone-due", 8000),
+			"tt-gone-few-votes": out("tt-gone-few-votes", 7999),
+		},
+	}
+	store := newFakeStore()
+	for _, id := range []string{"tt-in-chart", "tt-gone-due", "tt-gone-few-votes"} {
+		store.delay(id, lastWeek)
+	}
+	store.delayKind(media.TVShow, "tt-gone-show", lastWeek)
+
+	notifier := &recordingNotifier{}
+	tr := &Tracker{
+		Popular: imdb,
+		Store:   store,
+		Logger:  slog.New(slog.DiscardHandler),
+		now:     func() time.Time { return now },
+	}
+	cfg := Config{
+		Details:  fakeDetails{"tt-gone-due": {Language: "en"}},
+		Notifier: notifier,
+		Categories: []Category{{
+			Kind:         media.Movie,
+			Library:      &fakeLibrary{catalog: map[string]media.Title{"tt-gone-due": {Name: "Gone"}}},
+			Requirements: requirements,
+		}},
+	}
+
+	if s := tr.runOnce(t.Context(), cfg); s.Err != nil {
+		t.Fatalf("runOnce failed: %v", s.Err)
+	}
+
+	// Only the delayed movies out of the chart are looked up.
+	if want := []string{"tt-gone-due", "tt-gone-few-votes"}; !slices.Equal(imdb.asked, want) {
+		t.Errorf("looked up %v, want %v", imdb.asked, want)
+	}
+	if len(notifier.recs) != 1 || notifier.recs[0].IMDbID != "tt-gone-due" {
+		t.Fatalf("recommended %+v, want only tt-gone-due", notifier.recs)
+	}
+	if r := notifier.recs[0]; r.Rank != 0 || r.Votes != 8000 || !reflect.DeepEqual(r.Delayed, &lastWeek) {
+		t.Errorf("recommended %+v, want it out of the chart, with 8000 votes, delayed as %+v", r, lastWeek)
+	}
+	if got := store.status("tt-gone-few-votes"); got != media.StatusDelayed {
+		t.Errorf("tt-gone-few-votes recorded as %q, want it still delayed", got)
+	}
+
+	// A failed lookup fails the run, to be retried.
+	tr.Popular = imdb.fakePopular
+	store.delay("tt-gone-again", lastWeek)
+	if s := tr.runOnce(t.Context(), cfg); s.Err == nil {
+		t.Error("runOnce succeeded, want the lookup's failure")
 	}
 }
 

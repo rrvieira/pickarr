@@ -124,7 +124,8 @@ func TestRecommendations(t *testing.T) {
 			t.Errorf("Delay(%s) = %v, %v, want %v", tt.id, got, err, tt.want)
 		}
 	}
-	checkDelayed(t, s, map[string]media.Delayed{"tt1": {Rating: 7.4, Votes: 3200, RecommendedAt: firstTime}})
+	checkDelayed(t, s, media.Movie, map[string]media.Delayed{"tt1": {Rating: 7.4, Votes: 3200, RecommendedAt: firstTime}})
+	checkDelayed(t, s, media.TVShow, map[string]media.Delayed{})
 	checkPending(t, s, 1)
 
 	// Recommending a delayed title again replaces its recommendation, and
@@ -135,7 +136,7 @@ func TestRecommendations(t *testing.T) {
 	again.Votes = 6500
 	again.Delayed = &media.Delayed{Rating: 7.4, Votes: 3200, RecommendedAt: firstTime}
 	save(t, s, media.Movie, media.StatusSent, again)
-	checkDelayed(t, s, map[string]media.Delayed{})
+	checkDelayed(t, s, media.Movie, map[string]media.Delayed{})
 	got, _, _ = s.Recommendation(t.Context(), "tt1")
 	want = media.SavedRecommendation{Recommendation: again, Kind: media.Movie, Status: media.StatusSent, RecommendedAt: secondTime, UpdatedAt: secondTime}
 	if !sameRecommendation(got, want) {
@@ -184,7 +185,7 @@ func TestRecommendations(t *testing.T) {
 	if err := s.MarkAdded(t.Context(), "tt1", "http://radarr/movie/1"); err != nil {
 		t.Fatalf("MarkAdded: %v", err)
 	}
-	checkDelayed(t, s, map[string]media.Delayed{})
+	checkDelayed(t, s, media.Movie, map[string]media.Delayed{})
 	checkPending(t, s, 0)
 	if got, _, _ := s.Recommendation(t.Context(), "tt1"); got.Status != media.StatusAdded || got.LibraryURL != "http://radarr/movie/1" {
 		t.Errorf("added recommendation has status %q and library URL %q", got.Status, got.LibraryURL)
@@ -288,9 +289,9 @@ func sameRecommendation(a, b media.SavedRecommendation) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-func checkDelayed(t *testing.T, s *Store, want map[string]media.Delayed) {
+func checkDelayed(t *testing.T, s *Store, kind media.Kind, want map[string]media.Delayed) {
 	t.Helper()
-	got, err := s.Delayed(t.Context(), []string{"tt1", "tt2", "tt3", "tt-unknown"})
+	got, err := s.Delayed(t.Context(), kind)
 	if err != nil {
 		t.Fatalf("Delayed: %v", err)
 	}

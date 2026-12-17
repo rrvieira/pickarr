@@ -23,6 +23,10 @@ import (
 // waits before being recommended again.
 const delayPeriod = 7 * 24 * time.Hour
 
+// delayGrowth is the share by which a delayed title's votes may grow instead
+// of by its DelayVotes, when that takes fewer.
+const delayGrowth = 0.5
+
 // Settings are the settings as saved and edited. They are stored as JSON:
 // their field names must not change.
 type Settings struct {
@@ -52,7 +56,7 @@ type Requirements struct {
 	MinVotes  int     `json:"minVotes"`
 	MinRating float64 `json:"minRating"`
 	// DelayVotes is how many votes a title left for later must gain to be
-	// recommended again.
+	// recommended again, unless half as many as it had are fewer.
 	DelayVotes int `json:"delayVotes"`
 }
 
@@ -363,6 +367,7 @@ func (c *checker) requirements(field string, r Requirements, blacklist []string)
 		MinRating:         r.MinRating,
 		LanguageBlacklist: blacklist,
 		DelayVotes:        r.DelayVotes,
+		DelayGrowth:       delayGrowth,
 		DelayPeriod:       delayPeriod,
 	}
 }

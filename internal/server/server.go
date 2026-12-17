@@ -299,18 +299,19 @@ func (s *server) find(w http.ResponseWriter, r *http.Request) (media.SavedRecomm
 
 // recommendation is the JSON form of a media.SavedRecommendation.
 type recommendation struct {
-	IMDbID        string           `json:"imdbId"`
-	Kind          string           `json:"kind"`
-	Status        string           `json:"status"`
-	Title         string           `json:"title"`
-	Year          int              `json:"year"`
-	Overview      string           `json:"overview"`
-	PosterURL     string           `json:"posterUrl"`
-	Genres        []string         `json:"genres"`
-	From          string           `json:"from"`
-	IMDbURL       string           `json:"imdbUrl"`
-	Rating        float64          `json:"rating"`
-	Votes         int              `json:"votes"`
+	IMDbID    string   `json:"imdbId"`
+	Kind      string   `json:"kind"`
+	Status    string   `json:"status"`
+	Title     string   `json:"title"`
+	Year      int      `json:"year"`
+	Overview  string   `json:"overview"`
+	PosterURL string   `json:"posterUrl"`
+	Genres    []string `json:"genres"`
+	From      string   `json:"from"`
+	IMDbURL   string   `json:"imdbUrl"`
+	Rating    float64  `json:"rating"`
+	Votes     int      `json:"votes"`
+	// Rank is 0 for a delayed title that came back out of the chart.
 	Rank          int              `json:"rank"`
 	Language      string           `json:"language"`
 	Cast          []string         `json:"cast"`

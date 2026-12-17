@@ -43,3 +43,23 @@ func TestPopularLive(t *testing.T) {
 		})
 	}
 }
+
+// TestTitlesLive looks up titles on the real IMDb API.
+func TestTitlesLive(t *testing.T) {
+	c := New(&http.Client{Timeout: 30 * time.Second})
+
+	// The Shawshank Redemption, and an ID IMDb does not know.
+	items, err := c.Titles(t.Context(), []string{"tt0111161", "tt0000000"})
+	if err != nil {
+		t.Fatalf("Titles: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("Titles returned %d titles, want 2", len(items))
+	}
+	if p := items[0]; p.IMDbID != "tt0111161" || p.Title == "" || p.Year != 1994 || p.Votes < 1_000_000 || p.Rating == 0 || p.Rank != 0 {
+		t.Errorf("Titles[0] = %+v, want The Shawshank Redemption, out of the chart", p)
+	}
+	if p := items[1]; p.Title != "" || p.Year != 0 || p.Votes != 0 {
+		t.Errorf("Titles[1] = %+v, want an unknown title", p)
+	}
+}

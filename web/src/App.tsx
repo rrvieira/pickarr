@@ -55,8 +55,11 @@ const NOTICE_MS = 8000
 /** How often to look again while a scheduled check runs. */
 const POLL_MS = 3000
 
+/** Titles out of the chart, whose rank is 0, come after those in it. */
+const chartOrder = (r: Recommendation) => r.rank || Number.MAX_SAFE_INTEGER
+
 const byRecommended = (a: Recommendation, b: Recommendation) =>
-  Date.parse(b.recommendedAt) - Date.parse(a.recommendedAt) || a.rank - b.rank
+  Date.parse(b.recommendedAt) - Date.parse(a.recommendedAt) || chartOrder(a) - chartOrder(b)
 
 const byUpdated = (a: Recommendation, b: Recommendation) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
 

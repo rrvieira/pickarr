@@ -1,7 +1,7 @@
 // Package tracker periodically turns the popularity charts into
 // recommendations: it picks the popular titles that meet the requirements and
-// were never seen before, or whose delayed recommendation is due, enriches
-// them and sends them.
+// were never seen before, and the titles whose delayed recommendation is due,
+// in the chart or not, enriches them and sends them.
 package tracker
 
 import (
@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -19,9 +21,10 @@ import (
 // lookupConcurrency bounds how many titles are enriched at the same time.
 const lookupConcurrency = 8
 
-// PopularSource provides popularity charts.
+// PopularSource provides popularity charts, and how titles out of them stand.
 type PopularSource interface {
 	Popular(ctx context.Context, kind media.Kind) ([]media.Popular, error)
+	Titles(ctx context.Context, imdbIDs []string) ([]media.Popular, error)
 }
 
 // DetailsSource provides the original language and cast of titles.
@@ -42,7 +45,7 @@ type Library interface {
 type Store interface {
 	Add(ctx context.Context, kind media.Kind, imdbIDs ...string) error
 	Known(ctx context.Context, imdbIDs []string) (map[string]bool, error)
-	Delayed(ctx context.Context, imdbIDs []string) (map[string]media.Delayed, error)
+	Delayed(ctx context.Context, kind media.Kind) (map[string]media.Delayed, error)
 	SaveRecommendations(ctx context.Context, kind media.Kind, status media.Status, recs []media.Recommendation) error
 	CountPending(ctx context.Context) (int, error)
 }
@@ -425,6 +428,7 @@ func (t *Tracker) track(ctx context.Context, details DetailsSource, c Category) 
 	if err != nil {
 		return nil, err
 	}
+	charted := len(popular)
 
 	// Titles in the library are recorded so that they are not recommended
 	// even after being removed from it.
@@ -441,12 +445,29 @@ func (t *Tracker) track(ctx context.Context, details DetailsSource, c Category) 
 		inLibrary[id] = true
 	}
 
-	popularIDs := imdbIDs(popular, func(p media.Popular) string { return p.IMDbID })
-	known, err := t.Store.Known(ctx, popularIDs)
+	// Delayed titles that left the chart are looked up on their own, as they
+	// may have gained the votes to come back all the same.
+	delayed, err := t.Store.Delayed(ctx, c.Kind)
 	if err != nil {
 		return nil, err
 	}
-	delayed, err := t.Store.Delayed(ctx, popularIDs)
+	gone := make(map[string]bool, len(delayed))
+	for id := range delayed {
+		gone[id] = true
+	}
+	for _, p := range popular {
+		delete(gone, p.IMDbID)
+	}
+	if len(gone) > 0 {
+		titles, err := t.Popular.Titles(ctx, slices.Sorted(maps.Keys(gone)))
+		if err != nil {
+			return nil, err
+		}
+		popular = append(popular, titles...)
+	}
+
+	popularIDs := imdbIDs(popular, func(p media.Popular) string { return p.IMDbID })
+	known, err := t.Store.Known(ctx, popularIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -483,7 +504,7 @@ func (t *Tracker) track(ctx context.Context, details DetailsSource, c Category) 
 		}
 		wanted = append(wanted, r)
 	}
-	t.Logger.Info("tracked popular titles", "kind", c.Kind, "popular", len(popular), "candidates", len(candidates), "recommended", len(wanted))
+	t.Logger.Info("tracked popular titles", "kind", c.Kind, "popular", charted, "delayed_off_chart", len(popular)-charted, "candidates", len(candidates), "recommended", len(wanted))
 
 	// Titles in a blacklisted language are recorded so that they are not
 	// looked up again.

@@ -275,18 +275,13 @@ func (s *Store) CountPending(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// Delayed returns, for the delayed recommendations among the given IMDb IDs,
-// how they stood when last recommended.
-func (s *Store) Delayed(ctx context.Context, imdbIDs []string) (map[string]media.Delayed, error) {
+// Delayed returns the delayed recommendations of a kind, by IMDb ID, as they
+// stood when last recommended.
+func (s *Store) Delayed(ctx context.Context, kind media.Kind) (map[string]media.Delayed, error) {
 	delayed := make(map[string]media.Delayed)
-	if len(imdbIDs) == 0 {
-		return delayed, nil
-	}
-
-	in, args := inList(imdbIDs)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT imdb_id, rating, votes, recommended_at FROM recommendations WHERE status = ? AND imdb_id IN (`+in+`)`,
-		append([]any{string(media.StatusDelayed)}, args...)...)
+		`SELECT imdb_id, rating, votes, recommended_at FROM recommendations WHERE status = ? AND kind = ?`,
+		string(media.StatusDelayed), kind.String())
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}

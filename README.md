@@ -27,7 +27,7 @@ Pickarr keeps an eye on the most popular movies and TV shows on [IMDb](https://w
 
 4. On the web page, each recommendation shows its poster, synopsis, IMDb rating and votes, popularity rank, genres, original language, main cast, studio or network, and where it streams in your country. It awaits one of three answers:
    - **Add to Radarr/Sonarr**, monitored, with your quality profile and tag, and searched for right away.
-   - **Later** puts the decision off. The title comes back, showing how its rating changed, once it has gained the votes set in the settings and at least a week has passed, as long as it still meets the requirements.
+   - **Later** puts the decision off. The title comes back, showing how its rating changed, once it has gained the votes set in the settings, or half as many as it had if that is fewer, and at least a week has passed, as long as it still meets the requirements. Pickarr keeps checking it even after it leaves the popularity chart.
    - **Not interested**: it never comes back.
 5. The history lists every recommendation and the answer it got. Titles turned down, or blocked by their language, can still be added from there.
 
@@ -88,7 +88,7 @@ docker run -d --name pickarr --restart unless-stopped \
 
 Everything is set on the **Settings** page, and saved in the database in `/data`. Changes apply from the next check on: the recommendations made already, and the history, stay as they are.
 
-- **Requirements**, for movies and TV shows each: the least release year, IMDb votes and rating, and the votes a title left for later must gain to come back. Also the original languages never to recommend, as [ISO 639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) codes, e.g. `hi`.
+- **Requirements**, for movies and TV shows each: the least release year, IMDb votes and rating, and the votes a title left for later must gain to come back (half as many as it had are enough, if fewer). Also the original languages never to recommend, as [ISO 639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) codes, e.g. `hi`.
 - **Checks:** the times of day to check IMDb at. Pickarr also checks on start.
 - **Radarr and Sonarr:** their addresses, API keys and the quality profile of the titles added, which **Test connection** lists. Also the tag given to the titles added, created if missing. Inside Docker, the addresses must be reachable from the container: `http://radarr:7878` when Radarr is a service of the same Compose file, its LAN address otherwise.
 - **Streaming services:** the TMDb API key, and the country whose services are shown, as an [ISO 3166-1](https://en.wikipedia.org/wiki/ISO_3166-1_alpha-2) two-letter code.
@@ -149,7 +149,7 @@ Plain `go` commands need the web page built in `web/dist` first, which `make bui
 | `internal/settings` | The settings of the web page: defaults, checks, and what they configure                       |
 | `internal/media`    | Types shared by the other packages, and the recommendation requirements                       |
 | `internal/tracker`  | The scheduled checks that turn popular titles into recommendations                            |
-| `internal/imdb`     | IMDb popularity charts, from its GraphQL API                                                  |
+| `internal/imdb`     | IMDb popularity charts, and titles out of them, from its GraphQL API                          |
 | `internal/tmdb`     | Original language, cast and streaming services, from TMDb                                     |
 | `internal/tvdb`     | IMDb to TheTVDB ID mapping, needed to look series up in Sonarr                                |
 | `internal/servarr`  | Radarr and Sonarr clients                                                                     |

@@ -249,7 +249,7 @@ export function SettingsPage({ onSaved, onDirtyChange }: Props) {
                 <TextField
                   label="Votes to come back"
                   inputMode="numeric"
-                  hint="How many more votes a title left for later needs, at least a week later"
+                  hint="How many more votes a title left for later needs, at least a week later. Half as many as it had are enough, if fewer"
                   {...field(kind, 'delayVotes')}
                 />
               </fieldset>

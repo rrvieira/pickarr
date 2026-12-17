@@ -4,6 +4,7 @@ package media
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -42,7 +43,7 @@ func ParseKind(s string) (Kind, error) {
 	}
 }
 
-// Popular is an entry of a popularity chart.
+// Popular is an entry of a popularity chart, or a title looked up on its own.
 type Popular struct {
 	IMDbID string
 	Title  string
@@ -50,7 +51,8 @@ type Popular struct {
 	Link   string
 	Rating float64
 	Votes  int
-	Rank   int
+	// Rank is the position in the chart, or 0 for a title out of it.
+	Rank int
 }
 
 // Title is a movie or TV show as described by Radarr or Sonarr.
@@ -158,8 +160,12 @@ type Requirements struct {
 
 	// DelayVotes is how many votes a delayed title must gain, and
 	// DelayPeriod how long it must wait, after it was last recommended to be
-	// recommended again.
+	// recommended again. When DelayGrowth is not 0, a title whose votes would
+	// grow by that share with fewer votes than DelayVotes needs only those:
+	// a few thousand votes more say much of a title that had just as many,
+	// little of one that had hundreds of thousands.
 	DelayVotes  int
+	DelayGrowth float64
 	DelayPeriod time.Duration
 }
 
@@ -178,5 +184,9 @@ func (r Requirements) Blocks(language string) bool {
 // recommended and now stands as p, has gained enough votes and waited long
 // enough to be recommended again. It must still Match as well.
 func (r Requirements) Due(d Delayed, p Popular, now time.Time) bool {
-	return p.Votes >= d.Votes+r.DelayVotes && now.Sub(d.RecommendedAt) >= r.DelayPeriod
+	needed := r.DelayVotes
+	if r.DelayGrowth > 0 {
+		needed = min(needed, int(math.Ceil(float64(d.Votes)*r.DelayGrowth)))
+	}
+	return p.Votes >= d.Votes+needed && now.Sub(d.RecommendedAt) >= r.DelayPeriod
 }

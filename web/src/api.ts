@@ -17,6 +17,7 @@ export interface Recommendation {
   imdbUrl: string
   rating: number
   votes: number
+  /** The position in the IMDb popularity chart, 0 when out of it. */
   rank: number
   /** ISO 639-1 code of the original language. */
   language: string

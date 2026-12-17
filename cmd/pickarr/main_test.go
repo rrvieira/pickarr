@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -249,12 +250,23 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	// After a restart on the same database, everything is already known, and
-	// the delayed movie has not gained votes. The settings come from the
-	// database, no longer from the environment.
+	// the delayed movie, now out of the chart, is looked up on its own but has
+	// not gained votes. The settings come from the database, no longer from
+	// the environment.
+	if got := fake.lookedUp(); len(got) != 0 {
+		t.Errorf("IMDb looked up %v, while every delayed title was in its chart", got)
+	}
+	fake.takeOffChart("tt1000007")
 	restarted := startApp(t, fake, env)
 	restarted.waitForRun(t, 1)
 	if got := restarted.settings(t).Settings["movies"].(map[string]any)["minVotes"]; got != 100.0 {
 		t.Errorf("after restarting, movies.minVotes = %v, want the 100 it was changed to", got)
+	}
+	if got, want := fake.lookedUp(), []string{"tt1000007"}; !slices.Equal(got, want) {
+		t.Errorf("after restarting, IMDb looked up %v, want %v", got, want)
+	}
+	if got := restarted.recommendations(t)["tt1000007"]["status"]; got != "delayed" {
+		t.Errorf("after restarting, tt1000007 is %v, want it still delayed", got)
 	}
 	if err := restarted.stop(); err != nil {
 		t.Fatalf("pickarr stopped with: %v", err)

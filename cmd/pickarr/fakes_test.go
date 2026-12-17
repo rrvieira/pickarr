@@ -96,6 +96,10 @@ type fakeServices struct {
 
 	mu       sync.Mutex
 	messages []string
+	// offChart holds the IMDb IDs taken out of the charts, which IMDb still
+	// knows, and looked those it was asked for.
+	offChart map[string]bool
+	looked   []string
 	// streaming overrides, by IMDb ID, the streaming services of the charts.
 	streaming   map[string][]string
 	addedMovie  map[string]any
@@ -107,7 +111,7 @@ func newFakeServices(t *testing.T) *fakeServices {
 	f := &fakeServices{t: t}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST graphql.imdb.com/{$}", f.imdbChart)
+	mux.HandleFunc("POST graphql.imdb.com/{$}", f.imdbGraphQL)
 	mux.HandleFunc("GET api.themoviedb.org/3/find/{imdbID}", f.tmdbFind)
 	mux.HandleFunc("GET api.themoviedb.org/3/{family}/{tmdbID}/credits", f.tmdbCredits)
 	mux.HandleFunc("GET api.themoviedb.org/3/{family}/{tmdbID}/watch/providers", f.tmdbProviders)
@@ -197,29 +201,73 @@ func (f *fakeServices) sentMessages() []string {
 	return slices.Clone(f.messages)
 }
 
-func (f *fakeServices) imdbChart(w http.ResponseWriter, r *http.Request) {
+// takeOffChart takes titles out of their charts.
+func (f *fakeServices) takeOffChart(imdbIDs ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.offChart == nil {
+		f.offChart = map[string]bool{}
+	}
+	for _, id := range imdbIDs {
+		f.offChart[id] = true
+	}
+}
+
+// lookedUp returns the IMDb IDs IMDb was asked to look up on their own.
+func (f *fakeServices) lookedUp() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.looked)
+}
+
+func (f *fakeServices) imdbGraphQL(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("x-imdb-client-name") == "" {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	var body struct{ Query string }
+	var body struct {
+		Query     string
+		Variables struct{ IDs []string }
+	}
 	json.NewDecoder(r.Body).Decode(&body)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	node := func(t fakeTitle) map[string]any {
+		return map[string]any{
+			"id":                t.imdbID,
+			"originalTitleText": map[string]any{"text": t.name},
+			"releaseYear":       map[string]any{"year": t.year},
+			"ratingsSummary":    map[string]any{"aggregateRating": t.rating, "voteCount": t.votes},
+		}
+	}
+
+	if strings.Contains(body.Query, "titles(ids:") {
+		f.looked = append(f.looked, body.Variables.IDs...)
+		all := slices.Concat(movieChart, tvChart)
+		titles := make([]any, len(body.Variables.IDs))
+		for i, id := range body.Variables.IDs {
+			j := slices.IndexFunc(all, func(t fakeTitle) bool { return t.imdbID == id })
+			if j < 0 {
+				f.t.Errorf("IMDb asked for unknown title %s", id)
+				continue
+			}
+			titles[i] = node(all[j])
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"titles": titles}})
+		return
+	}
 
 	chart := movieChart
 	if strings.Contains(body.Query, "MOST_POPULAR_TV_SHOWS") {
 		chart = tvChart
 	}
-	edges := make([]any, len(chart))
+	edges := []any{}
 	for i, t := range chart {
-		edges[i] = map[string]any{
-			"currentRank": i + 1,
-			"node": map[string]any{
-				"id":                t.imdbID,
-				"originalTitleText": map[string]any{"text": t.name},
-				"releaseYear":       map[string]any{"year": t.year},
-				"ratingsSummary":    map[string]any{"aggregateRating": t.rating, "voteCount": t.votes},
-			},
+		if f.offChart[t.imdbID] {
+			continue
 		}
+		edges = append(edges, map[string]any{"currentRank": i + 1, "node": node(t)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"chartTitles": map[string]any{"edges": edges}}})
 }

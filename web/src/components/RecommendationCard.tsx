@@ -66,9 +66,15 @@ export function RecommendationCard({ rec, decisions, note, onDecide, onRefreshSt
             <Star size={14} aria-hidden className="star" /> <strong>{formatRating(rec.rating)}</strong>{' '}
             <span className="muted">({formatVotes(rec.votes)} votes)</span>
           </span>
-          <span title="Position in the IMDb popularity chart">
-            <TrendingUp size={14} aria-hidden /> #{rec.rank}
-          </span>
+          {rec.rank > 0 ? (
+            <span title="Position in the IMDb popularity chart">
+              <TrendingUp size={14} aria-hidden /> #{rec.rank}
+            </span>
+          ) : (
+            <span className="muted" title="It came back on its votes, out of the IMDb popularity chart">
+              Out of the chart
+            </span>
+          )}
         </p>
 
         <StreamingServices streaming={rec.streaming} onRefresh={() => onRefreshStreaming(rec)} />
